@@ -255,7 +255,7 @@ public struct DeviceCapability {
   }()
   public static let isGoodPerformance: Bool = {
     #if !canImport(Metal)
-      return true
+      return deviceMemoryBytes >= 5_368_709_120
     #else
       let physicalMemory = ProcessInfo.processInfo.physicalMemory
       // Should be 6GiB and above devices.
@@ -264,7 +264,7 @@ public struct DeviceCapability {
   }()
   public static let isHighPerformance: Bool = {
     #if !canImport(Metal)
-      return true
+      return deviceMemoryBytes >= 7_516_192_768
     #else
       let physicalMemory = ProcessInfo.processInfo.physicalMemory
       return physicalMemory >= 7_516_192_768  // This is 7 * 1024 * 1024 * 1024.
@@ -272,10 +272,10 @@ public struct DeviceCapability {
   }()
   public static let isMaxPerformance: Bool = {
     #if !canImport(Metal)
-      // On Linux + 2080Ti 11GB CPU-offload target: externalOnDemand needs isMaxPerformance=false
-      // to trigger block-level disk-on-demand for large models (zImage/seedvr2) avoiding OOM.
-      // The 11GB physical RAM threshold was for Apple iGPU, Linux has 30+GB RAM but only 11GB VRAM.
-      return false
+      // Discrete GPU: this must track the card, not the host. 11.8 GiB threshold keeps
+      // the 11 GiB 2080 Ti in the "high but not max" band, exactly like a 16 GiB card
+      // would be treated on Apple hardware.
+      return deviceMemoryBytes >= 11_811_160_064
     #else
       let physicalMemory = ProcessInfo.processInfo.physicalMemory
       return physicalMemory >= 11_811_160_064  // This is 11 * 1024 * 1024 * 1024.
@@ -283,12 +283,18 @@ public struct DeviceCapability {
   }()
   public static let isUltraPerformance: Bool = {
     #if !canImport(Metal)
-      return false
+      // 23 GiB: only cards that could hold a 14B+ dit resident qualify.
+      return deviceMemoryBytes >= 24_696_061_952
     #else
       let physicalMemory = ProcessInfo.processInfo.physicalMemory
       return physicalMemory >= 24_696_061_952  // This is 23 * 1024 * 1024 * 1024.
     #endif
   }()
+  /// Real device memory for every non-unified-memory platform lives in Diffusion's
+  /// ResidencyPolicy (SwiftDiffusion cannot import DataModels, and DataModels does
+  /// import Diffusion, so that is the only place both can share).
+  public static var deviceMemoryBytes: UInt64 { ResidencyPolicy.deviceMemoryBytes }
+
   public static let shouldConserveMemoryForSmallLLM: Bool = {  // Small here means 20~30B.
     #if arch(i386) || arch(x86_64) || !canImport(Metal)
       return true
@@ -306,10 +312,12 @@ public struct DeviceCapability {
     #endif
   }()
   public static var memoryCapacity: MemoryCapacity = {
-    let physicalMemory = ProcessInfo.processInfo.physicalMemory
-    if physicalMemory >= 24_696_061_952 {  // This is 23 * 1024 * 1024 * 1024.
+    // Must be the GPU's memory, not the host's: this drives VAE tile sizes and the
+    // legacy "!= .high means file backed" shortcut. See deviceMemoryBytes.
+    let deviceMemory = deviceMemoryBytes
+    if deviceMemory >= 24_696_061_952 {  // This is 23 * 1024 * 1024 * 1024.
       return .high
-    } else if physicalMemory >= 16_106_127_360 {  // This is 15 * 1024 * 1024 * 1024.
+    } else if deviceMemory >= 16_106_127_360 {  // This is 15 * 1024 * 1024 * 1024.
       return .medium
     }
     return .low
@@ -695,7 +703,7 @@ public struct DeviceCapability {
       guard (!isUltraPerformance && !(isMaxPerformance && is8BitModel)) || force else {
         return false
       }
-    case .zImage, .ernieImage, .ideogram4, .krea2:
+    case .zImage, .qwenImage2_1, .ernieImage, .ideogram4, .krea2:
       guard (!isUltraPerformance && !(isMaxPerformance && is8BitModel)) || force else {
         return false
       }

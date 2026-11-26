@@ -1,6 +1,7 @@
 import Collections
 import DiffusionMappings
 import Foundation
+import LLM
 import NNC
 import WeightsCache
 
@@ -101,6 +102,14 @@ extension TextEncoder {
       let externalData: DynamicGraph.Store.Codec =
         externalOnDemand
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+    if ProcessInfo.processInfo.environment["DT_TRACE_ENCODER"] != nil {
+      switch externalData {
+      case .externalOnDemand:
+        print("[ENC-TRACE] store=externalOnDemand memCap=\(deviceProperties.memoryCapacity == .high ? "high" : "notHigh") forceOnDemand=\(externalOnDemand)")
+      default:
+        print("[ENC-TRACE] store=externalData memCap=\(deviceProperties.memoryCapacity == .high ? "high" : "notHigh") forceOnDemand=\(externalOnDemand)")
+      }
+    }
       let cacheKey = "\(filePaths[0]):[hidream_o1_text_fixed]"
       if !weightsCache.detach(cacheKey, to: textModel.parameters) {
         graph.openStore(
@@ -1040,7 +1049,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[2], to: t5.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move T5 to on-demand.
       TensorData.makeExternalData(for: filePaths[2], graph: graph)
@@ -1097,7 +1106,7 @@ extension TextEncoder {
     textModel.compile(inputs: tokensTensorGPU, relativePositionBucketsGPU)
     // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     // Move T5 to on-demand.
     TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1159,7 +1168,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Pile T5 XL to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1271,7 +1280,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move ChatGLM3 to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1492,7 +1501,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: t5.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move T5 to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1740,7 +1749,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: llama3.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Llama3 8B to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1790,7 +1799,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move UMT5 XXL to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1861,6 +1870,269 @@ extension TextEncoder {
     return ([c, imageEmbeds], [textModel])
   }
 
+
+  // DT_TRACE_ENCODER: encoder routing trace.  Written to stderr *and* to a file so it
+  // survives stdout block-buffering inside the container (the earlier [ENC-QWEN] print
+  // never reached `docker logs`).
+  private func _encTrace(_ line: String) {
+    guard ProcessInfo.processInfo.environment["DT_TRACE_ENCODER"] != nil else { return }
+    let payload = (line + "\n").data(using: .utf8)!
+    FileHandle.standardError.write(payload)
+    let path = "/tmp/dt_enc_trace.log"
+    if let handle = FileHandle(forWritingAtPath: path) {
+      handle.seekToEndOfFile()
+      handle.write(payload)
+      handle.closeFile()
+    } else {
+      FileManager.default.createFile(atPath: path, contents: payload)
+    }
+  }
+
+  private func encodeQwenImage2_1(
+    images: [DynamicGraph.Tensor<FloatType>], tokens: [DynamicGraph.Tensor<Int32>],
+    tokenLengthUncond: inout Int, tokenLengthCond: inout Int
+  ) -> ([DynamicGraph.Tensor<FloatType>], [Model]) {
+    _encTrace("[ENC-QWEN] version=\(version) textEncoderVersion=\(String(describing: textEncoderVersion)) filePaths=\(filePaths)")
+    let graph = tokens[0].graph
+    let externalData: DynamicGraph.Store.Codec =
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+    if ProcessInfo.processInfo.environment["DT_TRACE_ENCODER"] != nil {
+      switch externalData {
+      case .externalOnDemand:
+        print("[ENC-QWEN] store=externalOnDemand memCap=\(deviceProperties.memoryCapacity == .high ? "high" : "notHigh") forceOnDemand=\(externalOnDemand)")
+      default:
+        print("[ENC-QWEN] store=externalData memCap=\(deviceProperties.memoryCapacity == .high ? "high" : "notHigh") forceOnDemand=\(externalOnDemand)")
+      }
+    }
+    let originalLength = tokens[0].shape[0] / 2
+    var tokens = tokens
+    var tokenLength = originalLength
+    // Drop exactly the system message, including the newline following im_end.
+    let drop = (0..<originalLength).first { tokens[0][originalLength + $0] == 151_645 }! + 2
+    let starts = (0..<tokenLengthCond).filter { tokens[0][originalLength + $0] == 151_655 }
+    precondition(starts.count == images.count)
+    let configuration = Qwen3_5VisionConfiguration(
+      hiddenSize: 1152, intermediateSize: 4304, outputHiddenSize: 4096, layers: 27)
+    var grids = [(t: Int, h: Int, w: Int)]()
+    var patches = [DynamicGraph.Tensor<Float>]()
+    for source in images {
+      let size = QwenImage2_1ReferenceSize(height: source.shape[1], width: source.shape[2])
+      let image = Upsample(
+        .bilinear, widthScale: Float(size.width) / Float(source.shape[2]),
+        heightScale: Float(size.height) / Float(source.shape[1]))(source.toGPU(0))
+      let shape = image.shape
+      var rgb = image[0..<1, 0..<shape[1], 0..<shape[2], 0..<3].copied()
+      if shape[3] == 4 {
+        // App transparent images are alpha-first, with alpha in [0, 1].
+        let alpha = image[0..<1, 0..<shape[1], 0..<shape[2], 0..<1].copied()
+        rgb = image[0..<1, 0..<shape[1], 0..<shape[2], 1..<4].copied() .* alpha + (1 - alpha)
+      }
+      let (patch, grid) = Qwen3_5VisionPreprocess(
+        rgb.rawValue.toCPU(), configuration: configuration, size: size)
+      grids.append(grid)
+      patches.append(graph.variable(patch.toGPU(0)))
+    }
+    var features = [DynamicGraph.Tensor<FloatType>]()
+    let codec: DynamicGraph.Store.Codec = [.jit, .q8p, .q6p, .ezm7, .i8x, externalData]
+    if !grids.isEmpty {
+      let rotary = graph.variable(
+        Qwen3_5VisionRotaryEmbedding(
+          gridThw: grids, configuration: configuration, of: Float.self
+        ).toGPU(0))
+      let offsets = graph.variable(Qwen3_5VisionSequenceOffsets(gridThw: grids).offsets.toGPU(0))
+      let patch =
+        patches.count == 1
+        ? patches[0]
+        : Concat(axis: 0)(inputs: patches[0], Array(patches.dropFirst()))[0].as(of: Float.self)
+      let vision = Qwen3_5VisionTransformer(
+        Float.self, gridThw: grids, configuration: configuration,
+        deepStackLayers: [8, 16, 24], attentionDataType: .Float16)
+      vision.maxConcurrency = .limit(1)
+      TensorData.makeExternalData(for: filePaths[0], graph: graph)
+      graph.openStore(
+        filePaths[0], flags: .readOnly,
+        externalStore: TensorData.externalStore(filePath: filePaths[0])
+      ) { store in
+        let positionWeight = store.read("__vision_model__[t-pos_embed-0-0]", codec: codec)!
+        let positions = graph.variable(
+          Qwen3_5VisionPositionEmbedding(
+            weight: positionWeight, gridThw: grids, configuration: configuration, of: Float.self
+          ).toGPU(0))
+        vision.compile(inputs: patch, positions, rotary, offsets)
+        if !weightsCache.detach("\(filePaths[0]):[vision_model]", to: vision.parameters) {
+          // The converted Qwen3-VL checkpoint uses the same short names as H3's vision tower.
+          var names = [String: String]()
+          for parameter in 0..<2 {
+            names["__vision_model__[t-model.visual.patch_embed.proj-0-\(parameter)]"] =
+              "__vision_model__[t-conv_in-0-\(parameter)]"
+            for layer in 0..<27 {
+              for (source, target) in [
+                ("attn.q_proj", "q_proj"), ("attn.k_proj", "k_proj"),
+                ("attn.v_proj", "v_proj"), ("attn.proj", "out_proj"),
+                ("norm1", "norm1"), ("norm2", "norm2"),
+                ("mlp.linear_fc1", "mlp_fc1"), ("mlp.linear_fc2", "mlp_fc2"),
+              ] {
+                names["__vision_model__[t-model.visual.blocks.\(layer).\(source)-0-\(parameter)]"] =
+                  "__vision_model__[t-\(target)-\(layer)-\(parameter)]"
+              }
+            }
+            for (source, target) in [
+              ("norm", "norm_out"), ("linear_fc1", "merger_mlp_0"),
+              ("linear_fc2", "merger_mlp_1"),
+            ] {
+              names["__vision_model__[t-model.visual.merger.\(source)-0-\(parameter)]"] =
+                "__vision_model__[t-\(target)-0-\(parameter)]"
+            }
+            for layer in 0..<3 {
+              for (source, target) in [
+                ("norm", "norm"), ("linear_fc1", "mlp_0"), ("linear_fc2", "mlp_1"),
+              ] {
+                names[
+                  "__vision_model__[t-model.visual.deepstack_merger_list.\(layer).\(source)-0-\(parameter)]"
+                ] =
+                  "__vision_model__[t-deepstack_\(layer)_\(target)-0-\(parameter)]"
+              }
+            }
+          }
+          store.read("vision_model", model: vision, codec: codec) { name, _, _, _ in
+            return .continue(names[name] ?? name)
+          }
+        }
+        features = vision(inputs: patch, positions, rotary, offsets).map {
+          DynamicGraph.Tensor<FloatType>(from: $0)
+        }
+        weightsCache.attach("\(filePaths[0]):[vision_model]", from: vision.parameters)
+      }
+    }
+    let expansion = grids.reduce(0) { $0 + $1.h * $1.w / 4 - 1 }
+    let length =
+      (isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond) + expansion
+    let textModel = Qwen3(
+      FloatType.self, vocabularySize: 151936, width: 4096, tokenLength: length,
+      layers: 36, MLP: 12288, heads: 32, outputHiddenStates: [35],
+      noFinalNormalizedOutput: true, batchSize: 1, usesFlashAttention: usesFlashAttention,
+      injectEmbeddings: !grids.isEmpty, deepStackLayers: grids.isEmpty ? 0 : 3)
+    textModel.maxConcurrency = .limit(1)
+    var spans = [(start: Int, height: Int, width: Int)]()
+    var offset = 0
+    for (start, grid) in zip(starts, grids) {
+      spans.append((start + offset, grid.h / 2, grid.w / 2))
+      offset += grid.h * grid.w / 4 - 1
+    }
+    if !grids.isEmpty {
+      var token = Tensor<Int32>(
+        Array(repeating: 151_643, count: length * 2), kind: .CPU, format: .NHWC,
+        shape: [length * 2])
+      if isCfgEnabled {
+        var offset = 0
+        var imageIndex = 0
+        for i in 0..<tokenLengthUncond {
+          let id = tokens[0][i]
+          if id == 151_655 {
+            let count = grids[imageIndex].h * grids[imageIndex].w / 4
+            for j in 0..<count {
+              token[offset + j] = id
+            }
+            offset += count
+            imageIndex += 1
+          } else {
+            token[offset] = id
+            offset += 1
+          }
+        }
+      }
+      var offset = length
+      var imageIndex = 0
+      for i in 0..<tokenLengthCond {
+        let id = tokens[0][originalLength + i]
+        if id == 151_655 {
+          let count = grids[imageIndex].h * grids[imageIndex].w / 4
+          for j in 0..<count {
+            token[offset + j] = id
+          }
+          offset += count
+          imageIndex += 1
+        } else {
+          token[offset] = id
+          offset += 1
+        }
+      }
+      tokens[0] = graph.variable(token)
+      tokenLength = length
+    }
+    let tokensTensorGPUCond = tokens[0][tokenLength..<(tokenLength + length)].toGPU(0)
+    let rotaryTensorGPU = graph.variable(
+      QwenVLRotaryEmbedding(sequenceLength: length, images: spans, of: FloatType.self).toGPU(0))
+    var causalAttentionMask = Tensor<FloatType>(
+      Array(repeating: 0, count: length * length), .CPU, .NHWC(1, 1, length, length))
+    for i in 0..<(length - 1) {
+      for j in (i + 1)..<length {
+        causalAttentionMask[0, 0, i, j] = -FloatType.greatestFiniteMagnitude
+      }
+    }
+    let causalAttentionMaskGPU = graph.variable(causalAttentionMask.toGPU(0))
+    var injectedEmbeddings = [DynamicGraph.Tensor<FloatType>]()
+    if !grids.isEmpty {
+      var tokenMask = Tensor<FloatType>(Array(repeating: 1, count: length), .CPU, .WC(length, 1))
+      for span in spans {
+        for row in span.start..<(span.start + span.height * span.width) { tokenMask[row, 0] = 0 }
+      }
+      injectedEmbeddings.append(graph.variable(tokenMask.toGPU(0)))
+      for feature in features {
+        var injected = graph.variable(.GPU(0), .WC(length, 4096), of: FloatType.self)
+        injected.full(0)
+        var start = 0
+        for span in spans {
+          let count = span.height * span.width
+          injected[span.start..<(span.start + count), 0..<4096] =
+            feature[start..<(start + count), 0..<4096]
+          start += count
+        }
+        injectedEmbeddings.append(injected)
+      }
+    }
+    textModel.compile(
+      inputs: [tokensTensorGPUCond, rotaryTensorGPU, causalAttentionMaskGPU] + injectedEmbeddings)
+    if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
+      TensorData.makeExternalData(for: filePaths[0], graph: graph)
+      graph.openStore(
+        filePaths[0], flags: .readOnly,
+        externalStore: TensorData.externalStore(filePath: filePaths[0])
+      ) { store in
+        store.read("text_model", model: textModel, codec: codec)
+      }
+    }
+    let cCond = textModel(
+      inputs: tokensTensorGPUCond, [rotaryTensorGPU, causalAttentionMaskGPU] + injectedEmbeddings
+    )[0].as(of: FloatType.self)[drop..<length, 0..<4096].copied().reshaped(
+      .HWC(1, length - drop, 4096))
+    let context: DynamicGraph.Tensor<FloatType>
+    if isCfgEnabled {
+      let tokensTensorGPUUncond = tokens[0][0..<length].toGPU(0)
+      let cUncond = textModel(
+        inputs: tokensTensorGPUUncond,
+        [rotaryTensorGPU, causalAttentionMaskGPU] + injectedEmbeddings
+      )[0].as(of: FloatType.self)[drop..<length, 0..<4096].copied().reshaped(
+        .HWC(1, length - drop, 4096))
+      context = Functional.concat(axis: 0, cUncond, cCond)
+    } else {
+      context = cCond
+    }
+    weightsCache.attach(filePaths[0], from: textModel.parameters)
+    tokenLengthUncond += expansion - drop
+    tokenLengthCond += expansion - drop
+    var imageMask = Tensor<FloatType>(
+      Array(repeating: 0, count: length - drop), .CPU, .HWC(1, length - drop, 1))
+    for span in spans {
+      for row in (span.start - drop)..<(span.start - drop + span.height * span.width) {
+        imageMask[0, row, 0] = 1
+      }
+    }
+    return ([context, graph.variable(imageMask.toGPU(0))], [textModel])
+  }
+
+
   private func encodeQwen(
     images: [DynamicGraph.Tensor<FloatType>],
     tokens: [DynamicGraph.Tensor<Int32>], positions: [DynamicGraph.Tensor<Int32>],
@@ -1872,7 +2144,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     var tokenLength = tokens[0].shape[0] / 2
     var tokens = tokens
@@ -2282,7 +2554,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Qwen3(
@@ -2618,7 +2890,7 @@ extension TextEncoder {
       if !weightsCache.detach(filePaths[3], to: t5.parameters) {
         // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
         let externalData: DynamicGraph.Store.Codec =
-          externalOnDemand || deviceProperties.memoryCapacity != .high
+          ResidencyPolicy.streamingPreferred(filePaths: filePaths)
           ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
         // Move T5 to on-demand.
         TensorData.makeExternalData(for: filePaths[3], graph: graph)
@@ -2690,7 +2962,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: llama3.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        externalOnDemand || deviceProperties.memoryCapacity != .high
+        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Llama3 8B to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -2725,7 +2997,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Mistral3(
@@ -2840,7 +3112,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Mistral3(
@@ -2896,7 +3168,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let channels: Int
@@ -2992,7 +3264,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let batchSize = isCfgEnabled ? 2 : 1
@@ -3061,7 +3333,7 @@ extension TextEncoder {
     precondition(filePaths.count >= 2)
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let batchSize = isCfgEnabled ? 2 : 1
@@ -3234,7 +3506,7 @@ extension TextEncoder {
     precondition(filePaths.count >= 2)
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let paddedSourceTokenLength = tokens[0].shape[0] / 2
     var sourceTokenLengthUncond: Int? = nil
@@ -3461,9 +3733,10 @@ extension TextEncoder {
   )
     -> ([DynamicGraph.Tensor<FloatType>], [Model])
   {
+    _encTrace("[ENC-LTX2] version=\(version) textEncoderVersion=\(String(describing: textEncoderVersion)) filePaths=\(filePaths)")
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand || deviceProperties.memoryCapacity != .high
+      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Gemma3(
@@ -3828,6 +4101,11 @@ extension TextEncoder {
         tokens: tokens, positions: positions, mask: mask, injectedEmbeddings: injectedEmbeddings,
         tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
         textModels: existingTextModels)
+    case .qwenImage2_1:
+      _encTrace("[ENC-DISPATCH] qwenImage2_1 version=\(version)")
+      return encodeQwenImage2_1(
+        images: images, tokens: tokens,
+        tokenLengthUncond: &tokenLengthUncond, tokenLengthCond: &tokenLengthCond)
     case .qwenImage:
       return encodeQwen(
         images: images,
@@ -3911,7 +4189,7 @@ extension TextEncoder {
           ).0
       case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .sdxlBase, .sdxlRefiner,
         .ssd1b, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .hiDreamO1, .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+        .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
         .flux2_4b, .cosmos2_5_2b, .ideogram4, .krea2, .ltx2, .ltx2_3, .seedvr2_3b,
         .seedvr2_7b, .longcatVideoAvatar1_5:
         fatalError()
@@ -3950,7 +4228,7 @@ extension TextEncoder {
                   }
                 case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .sdxlBase,
                   .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo,
-                  .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .wan22_5b,
+                  .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b,
                   .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b, .ltx2,
                   .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
                   .longcatVideoAvatar1_5:
@@ -3992,7 +4270,7 @@ extension TextEncoder {
                 }
               case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .sdxlBase,
                 .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo,
-                .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .wan22_5b,
+                .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b,
                 .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b, .ltx2,
                 .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
                 .longcatVideoAvatar1_5:

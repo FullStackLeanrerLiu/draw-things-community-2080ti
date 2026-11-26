@@ -127,7 +127,7 @@ extension UNetProtocol {
         )
         .toGPU(0))
     case .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-      .hiDreamI1, .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+      .hiDreamI1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
       .cosmos2_5_2b, .ideogram4, .krea2, .ltx2, .ltx2_3, .longcatVideoAvatar1_5:
       return nil
     case .seedvr2_3b, .seedvr2_7b:
@@ -318,6 +318,12 @@ public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint
           index..<(index + 1), 0..<shape[1], 0..<shape[2]
         ].copied()
       })
+  case .qwenImage2_1:
+    precondition(conditions.count == 6 + 2 * 32)
+    return Array(conditions.prefix(1))
+      + conditions[1..<6].map {
+        DynamicGraph.Tensor<FloatType>($0)[index..<(index + 1), 0..<4096].copied()
+      } + Array(conditions.dropFirst(6))
   case .qwenImage:
     return conditions[0..<(conditions.count - 718)]
       + conditions[(conditions.count - 718)..<(conditions.count - 2)].map {
@@ -609,7 +615,7 @@ public func externalOnDemandPartially(
     case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
       .wurstchenStageB, .sd3, .pixart, .auraflow, .wan21_1_3b, .wan22_5b:
       return false
-    case .flux1, .sd3Large, .hunyuanVideo, .hiDreamI1, .hiDreamO1, .wan21_14b, .qwenImage, .zImage,
+    case .flux1, .sd3Large, .hunyuanVideo, .hiDreamI1, .hiDreamO1, .wan21_14b, .qwenImage, .qwenImage2_1, .zImage,
       .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b, .ltx2, .ltx2_3, .seedvr2_3b,
       .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
       return true
@@ -1474,6 +1480,42 @@ extension UNetFromNNC {
             ).1)
         }
       }
+    case .qwenImage2_1:
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 4, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 4, startHeight) : startHeight
+      tiledAudioHeight = 0
+      tileScaleFactor = 4
+      didRunLoRASeparately =
+        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
+        && canRunLoRASeparately
+      if didRunLoRASeparately {
+        configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { inputs in
+            LoRAQwenImage2_1(
+              FloatType.self, batchSize: inputs[0].shape[0],
+              height: inputs[0].shape[1], width: inputs[0].shape[2],
+              prefixLength: inputs[7].shape[1],
+              channels: 4096, layers: 32,
+              usesFlashAttention: valueOr(useFlashAttention, .scaleMerged),
+              LoRAConfiguration: configuration
+            ).1
+          })
+      } else {
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { inputs in
+            QwenImage2_1(
+              FloatType.self, batchSize: inputs[0].shape[0],
+              height: inputs[0].shape[1], width: inputs[0].shape[2],
+              prefixLength: inputs[7].shape[1],
+              channels: 4096, layers: 32,
+              usesFlashAttention: valueOr(useFlashAttention, .scaleMerged)
+            ).1
+          })
+      }
     case .qwenImage:
       tiledWidth =
         tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 8, startWidth) : startWidth
@@ -1986,7 +2028,7 @@ extension UNetFromNNC {
         c.append(contentsOf: injectedIPAdapters)
       case .v2, .sd3, .sd3Large, .pixart, .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
+        .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
         .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
         .longcatVideoAvatar1_5:
         fatalError()
@@ -2050,13 +2092,20 @@ extension UNetFromNNC {
     case .wurstchenStageC:
       modelKey = "stage_c"
     case .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-      .hiDreamI1, .hiDreamO1, .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+      .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
       .flux2_4b, .cosmos2_5_2b, .ideogram4, .krea2, .ltx2, .ltx2_3, .seedvr2_3b,
       .seedvr2_7b, .longcatVideoAvatar1_5:
       modelKey = "dit"
     }
+    // Size-aware residency: pin the dit on the GPU whenever its weights fit, stream it
+    // only when they do not. The version/device-class heuristic above cannot see the
+    // checkpoint size and assumes Apple unified memory, so it must not decide alone here.
+    let externalOnDemandResolved = ResidencyPolicy.streamingPreferred(
+      filePath: filePath,
+      workspaceBytes: ResidencyPolicy.workspaceEstimateBytes(
+        width: startWidth * tileScaleFactor, height: startHeight * tileScaleFactor))
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemand
+      externalOnDemandResolved
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let loadedFromWeightsCache = weightsCache.detach(filePath, to: unet.unwrapped.parameters)
 
@@ -2172,6 +2221,8 @@ extension UNetFromNNC {
                 uniqueKeysWithValues: (0..<36).map {
                   return ($0, $0)
                 })
+            case .qwenImage2_1:
+              return Dictionary(uniqueKeysWithValues: (0..<32).map { ($0, $0) })
             case .qwenImage:
               return [Int: Int](
                 uniqueKeysWithValues: (0..<60).map {
@@ -2690,6 +2741,18 @@ extension UNetFromNNC {
             (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<shape[3]
           ].copied().reshaped(.NHWC(shape[0], t * h * w, 1, shape[3]))
         }
+      case .qwenImage2_1:
+        if $0.0 == 0 {
+          let shape = $0.1.shape
+          let rotary = DynamicGraph.Tensor<Float>($0.1).reshaped(
+            .NHWC(shape[0], originalShape[1], originalShape[2], shape[3]))
+          let h = inputEndYPad - inputStartYPad
+          let w = inputEndXPad - inputStartXPad
+          return rotary[
+            0..<shape[0], inputStartYPad..<inputEndYPad, inputStartXPad..<inputEndXPad,
+            0..<shape[3]
+          ].copied().reshaped(.NHWC(shape[0], h * w, 1, shape[3]))
+        }
       case .qwenImage:
         if $0.0 == 0 {
           let shape = $0.1.shape
@@ -3068,6 +3131,28 @@ extension UNetFromNNC {
       } else {
         unet.compile(inputs: inputs)
       }
+      return
+    case .qwenImage2_1:
+      guard isCfgEnabled else {
+        unet.compile(inputs: inputs)
+        return
+      }
+      let inputs: [DynamicGraph.AnyTensor] = inputs.enumerated().map {
+        let shape = $0.1.shape
+        switch $0.0 {
+        case 0, 7...:
+          return DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+          ].copied()
+        case 1:
+          return DynamicGraph.Tensor<Float>($0.1)[
+            0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+          ].copied()
+        default:
+          return $0.1
+        }
+      }
+      unet.compile(inputs: inputs)
       return
     case .qwenImage:
       guard isCfgEnabled else {
@@ -3805,6 +3890,102 @@ extension UNetFromNNC {
         etCond = unet(
           inputs: xCond, [textCond] + fixedSuffix
         )[0].as(of: FloatType.self)
+      }
+      return Functional.concat(axis: 0, etUncond, etCond)
+    case .qwenImage2_1:
+      guard isCfgEnabled else {
+        return unet(inputs: firstInput, restInputs)[0].as(of: FloatType.self)
+      }
+      let shape = firstInput.shape
+      let etUncond: DynamicGraph.Tensor<FloatType>
+      let etCond: DynamicGraph.Tensor<FloatType>
+      if tokenLengthCond > tokenLengthUncond {
+        // Evaluate the longest branch first to match the compiled graph.
+        let xCond = firstInput[(shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+          .copied()
+        let otherConds: [DynamicGraph.AnyTensor] = restInputs.enumerated().map {
+          let shape = $0.1.shape
+          switch $0.0 {
+          case 0:
+            return DynamicGraph.Tensor<Float>($0.1)[
+              (shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]
+            ].copied()
+          case 6...:
+            let length = shape[1] - max(tokenLengthUncond, tokenLengthCond) + tokenLengthCond
+            return DynamicGraph.Tensor<FloatType>($0.1)[
+              (shape[0] / 2)..<shape[0], 0..<length, 0..<shape[2], 0..<shape[3]
+            ].copied()
+          default:
+            return $0.1
+          }
+        }
+        etCond = unet(inputs: xCond, otherConds)[0].as(of: FloatType.self)
+        etCond.graph.joined()
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etCond, etCond)
+        }
+        let xUncond = firstInput[0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+          .copied()
+        let otherUnconds: [DynamicGraph.AnyTensor] = restInputs.enumerated().map {
+          let shape = $0.1.shape
+          switch $0.0 {
+          case 0:
+            return DynamicGraph.Tensor<Float>($0.1)[
+              0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+            ].copied()
+          case 6...:
+            let length = shape[1] - max(tokenLengthUncond, tokenLengthCond) + tokenLengthUncond
+            return DynamicGraph.Tensor<FloatType>($0.1)[
+              0..<(shape[0] / 2), 0..<length, 0..<shape[2], 0..<shape[3]
+            ].copied()
+          default:
+            return $0.1
+          }
+        }
+        etUncond = unet(inputs: xUncond, otherUnconds)[0].as(of: FloatType.self)
+      } else {
+        let xUncond = firstInput[0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+          .copied()
+        let otherUnconds: [DynamicGraph.AnyTensor] = restInputs.enumerated().map {
+          let shape = $0.1.shape
+          switch $0.0 {
+          case 0:
+            return DynamicGraph.Tensor<Float>($0.1)[
+              0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]
+            ].copied()
+          case 6...:
+            let length = shape[1] - max(tokenLengthUncond, tokenLengthCond) + tokenLengthUncond
+            return DynamicGraph.Tensor<FloatType>($0.1)[
+              0..<(shape[0] / 2), 0..<length, 0..<shape[2], 0..<shape[3]
+            ].copied()
+          default:
+            return $0.1
+          }
+        }
+        etUncond = unet(inputs: xUncond, otherUnconds)[0].as(of: FloatType.self)
+        etUncond.graph.joined()
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etUncond, etUncond)
+        }
+        let xCond = firstInput[(shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+          .copied()
+        let otherConds: [DynamicGraph.AnyTensor] = restInputs.enumerated().map {
+          let shape = $0.1.shape
+          switch $0.0 {
+          case 0:
+            return DynamicGraph.Tensor<Float>($0.1)[
+              (shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]
+            ].copied()
+          case 6...:
+            let length = shape[1] - max(tokenLengthUncond, tokenLengthCond) + tokenLengthCond
+            return DynamicGraph.Tensor<FloatType>($0.1)[
+              (shape[0] / 2)..<shape[0], 0..<length, 0..<shape[2], 0..<shape[3]
+            ].copied()
+          default:
+            return $0.1
+          }
+        }
+        etCond = unet(inputs: xCond, otherConds)[0].as(of: FloatType.self)
       }
       return Functional.concat(axis: 0, etUncond, etCond)
     case .qwenImage:
@@ -4721,7 +4902,7 @@ extension UNetFromNNC {
     switch version {
     case .v1, .v2, .kandinsky21, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .wurstchenStageC,
       .wurstchenStageB, .sd3, .pixart, .auraflow, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b,
-      .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2,
+      .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
       .flux2_9b,
       .flux2_4b, .cosmos2_5_2b, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
       .longcatVideoAvatar1_5:
@@ -4831,7 +5012,7 @@ extension UNetFromNNC {
     switch version {
     case .wurstchenStageB:
       tileScaleFactor = 16
-    case .wan22_5b:
+    case .wan22_5b, .qwenImage2_1:
       tileScaleFactor = 4
     case .ltx2, .ltx2_3:
       tileScaleFactor = 2
@@ -5082,7 +5263,7 @@ extension UNetFromNNC {
         c = newC
       case .v2, .sd3, .sd3Large, .pixart, .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
+        .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
         .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
         .longcatVideoAvatar1_5:
         fatalError()
@@ -5117,7 +5298,7 @@ extension UNetFromNNC {
       return x
     case .v1, .v2, .sd3, .sd3Large, .pixart, .auraflow, .flux1, .sdxlBase, .sdxlRefiner, .ssd1b,
       .svdI2v, .kandinsky21, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
-      .hiDreamO1, .qwenImage, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+      .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
       .cosmos2_5_2b,
       .ideogram4, .krea2, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
       .longcatVideoAvatar1_5:
