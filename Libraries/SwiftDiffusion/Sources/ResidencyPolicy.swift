@@ -84,6 +84,26 @@ public enum ResidencyPolicy {
     streamingPreferred(filePaths: [filePath], workspaceBytes: workspaceBytes)
   }
 
+  /// Budget for a *first* stage that will be followed by the DiT.
+  ///
+  /// The encoder is called once, its conditioning is then frozen, and the DiT that follows
+  /// is usually the largest thing in the pipeline (the qwen-edit 2509 DiT is 17 GiB). Judging
+  /// the encoder on the whole card therefore pins 8.6 GiB — the 7.3 GiB text tower plus the
+  /// 1.3 GiB vision tower — and leaves ~0.5 GiB for the DiT, which is a guaranteed stop. Half
+  /// the card keeps the encoder fast on small towers (zImage's 4.2 GiB still fits) while
+  /// leaving room for the next stage on the big ones.
+  public static var encoderResidentBudgetBytes: UInt64 { deviceMemoryBytes * 7 / 10 }
+
+  public static func streamingPreferredForEncoder(filePaths: [String]) -> Bool {
+    let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
+    guard bytes > 0 else { return false }
+    let stream = bytes > encoderResidentBudgetBytes
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(encoderResidentBudgetBytes >> 20)MB stream=\(stream)")
+    }
+    return stream
+  }
+
   /// Rough activation + workspace footprint for a canvas: ~2 GiB base plus ~2 GiB per
   /// megapixel. Only used for residency, so it deliberately overshoots: overshooting
   /// makes a stage stream (slower but safe), undershooting would let the guard abort.

@@ -87,6 +87,19 @@ public final class WeightsCache {
   public func removeAll() {
     map.removeAll()
     heap = Heap()
+    currentTotalSize = 0
+  }
+
+  /// Drop every cached entry whose key does not belong to `prefix`.
+  ///
+  /// On a discrete GPU the cache holds *GPU* tensors, so a warm text encoder can keep
+  /// 8+ GiB pinned long after its conditioning was computed and starve the DiT that
+  /// follows it. Stage hand-off needs an eviction that keeps only the model about to run.
+  public func removeAll(except prefix: String) {
+    let keys = map.keys.filter { !$0.hasPrefix(prefix) }
+    for key in keys {
+      _ = remove(at: key)
+    }
   }
 
   // Evict the smallest item if the cache is over capacity

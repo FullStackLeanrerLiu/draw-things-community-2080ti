@@ -1049,7 +1049,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[2], to: t5.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move T5 to on-demand.
       TensorData.makeExternalData(for: filePaths[2], graph: graph)
@@ -1106,7 +1106,7 @@ extension TextEncoder {
     textModel.compile(inputs: tokensTensorGPU, relativePositionBucketsGPU)
     // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     // Move T5 to on-demand.
     TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1168,7 +1168,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Pile T5 XL to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1280,7 +1280,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move ChatGLM3 to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1501,7 +1501,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: t5.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move T5 to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1749,7 +1749,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: llama3.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Llama3 8B to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1799,7 +1799,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: textModel.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move UMT5 XXL to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -1895,7 +1895,7 @@ extension TextEncoder {
     _encTrace("[ENC-QWEN] version=\(version) textEncoderVersion=\(String(describing: textEncoderVersion)) filePaths=\(filePaths)")
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     if ProcessInfo.processInfo.environment["DT_TRACE_ENCODER"] != nil {
       switch externalData {
@@ -2144,7 +2144,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     var tokenLength = tokens[0].shape[0] / 2
     var tokens = tokens
@@ -2554,7 +2554,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Qwen3(
@@ -2890,7 +2890,7 @@ extension TextEncoder {
       if !weightsCache.detach(filePaths[3], to: t5.parameters) {
         // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
         let externalData: DynamicGraph.Store.Codec =
-          ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+          ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
           ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
         // Move T5 to on-demand.
         TensorData.makeExternalData(for: filePaths[3], graph: graph)
@@ -2962,7 +2962,7 @@ extension TextEncoder {
     if !weightsCache.detach(filePaths[0], to: llama3.parameters) {
       // If we have more than 24GiB RAM, and not forced to be on demand. We load the whole thing (better for weights cache).
       let externalData: DynamicGraph.Store.Codec =
-        ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+        ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
         ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
       // Move Llama3 8B to on-demand.
       TensorData.makeExternalData(for: filePaths[0], graph: graph)
@@ -2997,7 +2997,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Mistral3(
@@ -3112,7 +3112,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Mistral3(
@@ -3168,7 +3168,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let channels: Int
@@ -3264,7 +3264,7 @@ extension TextEncoder {
   {
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let batchSize = isCfgEnabled ? 2 : 1
@@ -3333,7 +3333,7 @@ extension TextEncoder {
     precondition(filePaths.count >= 2)
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let batchSize = isCfgEnabled ? 2 : 1
@@ -3506,7 +3506,7 @@ extension TextEncoder {
     precondition(filePaths.count >= 2)
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let paddedSourceTokenLength = tokens[0].shape[0] / 2
     var sourceTokenLengthUncond: Int? = nil
@@ -3736,7 +3736,7 @@ extension TextEncoder {
     _encTrace("[ENC-LTX2] version=\(version) textEncoderVersion=\(String(describing: textEncoderVersion)) filePaths=\(filePaths)")
     let graph = tokens[0].graph
     let externalData: DynamicGraph.Store.Codec =
-      ResidencyPolicy.streamingPreferred(filePaths: filePaths)
+      ResidencyPolicy.streamingPreferredForEncoder(filePaths: filePaths)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let tokenLength = tokens[0].shape[0] / 2
     let textModel = Gemma3(

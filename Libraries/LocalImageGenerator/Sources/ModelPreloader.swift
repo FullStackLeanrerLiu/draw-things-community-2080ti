@@ -543,7 +543,7 @@ extension ModelPreloader {
     case .sdxlBase, .sdxlRefiner, .ssd1b:
       conditionalLength = 1280
     case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
-      .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage,
+      .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1,
       .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
       .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
       fatalError()
@@ -774,7 +774,7 @@ extension ModelPreloader {
           textModelLoRAPrefix = "__te2"
         case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-          .qwenImage,
+          .qwenImage, .qwenImage2_1,
           .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
           .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
           .longcatVideoAvatar1_5:
@@ -816,7 +816,7 @@ extension ModelPreloader {
                     }
                   case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
                     .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-                    .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage,
+                    .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage,
                     .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b,
                     .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
                     fatalError()
@@ -861,7 +861,7 @@ extension ModelPreloader {
                   }
                 case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
                   .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-                  .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage,
+                  .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage,
                   .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b,
                   .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
                   fatalError()
@@ -1167,7 +1167,7 @@ extension ModelPreloader {
             return false
           case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .sdxlBase, .sdxlRefiner, .ssd1b,
             .wurstchenStageB, .wurstchenStageC, .svdI2v, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-            .hiDreamI1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2,
+            .hiDreamI1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2,
             .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
             .longcatVideoAvatar1_5:
             return DeviceCapability.isLowPerformance
@@ -1350,6 +1350,28 @@ extension ModelPreloader {
     sampler: any Sampler<FloatType, UNetWrapper<FloatType>>, scale: DeviceCapability.Scale,
     tokenLengthUncond: Int, tokenLengthCond: Int
   ) -> [UNetWrapper<FloatType>?] {
+    // Stage hand-off, cache side: on a dGPU WeightsCache holds *GPU* tensors, so a warm
+    // text encoder keeps 8+ GiB pinned long after its conditioning was computed. Drop
+    // everything that does not belong to the DiT that is about to run.
+    if weightsCache.totalSize > 0 {
+      weightsCache.removeAll(except: sampler.filePath)
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] weights cache after hand-off = \(weightsCache.totalSize >> 20)MB")
+      }
+    }
+    // Stage hand-off (sequential loading): the conditioning for this request is already
+    // computed, so the text encoder is dead weight for the rest of the pass. Release it
+    // before the DiT is pulled onto the card, otherwise both stages compete for VRAM and
+    // the residency policy has to stream the DiT — which costs far more than reloading the
+    // encoder from the page cache on the next request.
+    if textModel != nil {
+      textModel = nil
+      textEncoderFilePaths = nil
+      textEncoderVersion = nil
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] release text encoder before unet load")
+      }
+    }
     guard (mode == .preload || mode == .yes || mode == .unet) && isEnabled else {
       unet = UNetWrapper()
       return [nil]
@@ -1404,7 +1426,7 @@ extension ModelPreloader {
     }
     switch sampler.version {
     case .auraflow, .flux1, .hiDreamI1, .hiDreamO1, .hunyuanVideo, .sd3, .sd3Large, .wan21_14b,
-      .wan21_1_3b, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+      .wan21_1_3b, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
       .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
       .longcatVideoAvatar1_5:
       let unet: UNetWrapper<FloatType>? = {
