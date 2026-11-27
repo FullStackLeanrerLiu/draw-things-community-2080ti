@@ -7,6 +7,7 @@ swift_library(
     visibility = ["//visibility:public"],
     deps = [
         "//Libraries/ModelZoo",
+        "@SwiftCrypto//:Crypto",
     ],
 )
 

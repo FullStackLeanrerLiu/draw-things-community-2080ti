@@ -46,6 +46,28 @@ public enum ResidencyPolicy {
     #endif
   }()
 
+  /// What the rest of this request needs, so a stage can be judged against the whole
+  /// pipeline instead of against the card alone. The text encoder is the first stage and
+  /// the generator (DiT) is the next one; whichever of the two is larger should be the one
+  /// that streams, because streaming cost scales with the number of bytes touched.
+  private final class PipelineHint: @unchecked Sendable {
+    static let shared = PipelineHint()
+    var generatorBytes: UInt64 = 0
+    var forceGeneratorStreaming = false
+  }
+
+  /// Call once per request, before the text encoder is created.
+  public static func preparePipeline(generatorFilePaths: [String]) {
+    let hint = PipelineHint.shared
+    hint.generatorBytes = generatorFilePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
+    hint.forceGeneratorStreaming = false
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] pipeline generator=\(hint.generatorBytes >> 20)MB")
+    }
+  }
+
+  public static var plannedGeneratorBytes: UInt64 { PipelineHint.shared.generatorBytes }
+
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
   /// 25% of the card stays free for activations, workspace growth and allocator slack.
   public static var residentWeightBudgetBytes: UInt64 { deviceMemoryBytes * 17 / 20 }
@@ -72,6 +94,16 @@ public enum ResidencyPolicy {
   ) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
+    let hint = PipelineHint.shared
+    if hint.forceGeneratorStreaming, hint.generatorBytes > 0,
+      bytes >= hint.generatorBytes / 2
+    {
+      hint.forceGeneratorStreaming = false
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] generator weights=\(bytes >> 20)MB forced stream (encoder kept resident)")
+      }
+      return true
+    }
     let total = bytes + workspaceBytes
     let stream = total > residentWeightBudgetBytes
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
@@ -97,7 +129,24 @@ public enum ResidencyPolicy {
   public static func streamingPreferredForEncoder(filePaths: [String]) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
-    let stream = bytes > encoderResidentBudgetBytes
+    let hint = PipelineHint.shared
+    var stream = bytes > encoderResidentBudgetBytes
+    if hint.generatorBytes > 0 {
+      let card = deviceMemoryBytes
+      if bytes + hint.generatorBytes <= residentWeightBudgetBytes {
+        // Both stages fit: nothing has to stream.
+        stream = false
+      } else if hint.generatorBytes <= card * 3 / 5 {
+        // The generator is small enough to live in a streaming window on its own, so the
+        // cheaper plan is to pin the encoder and let the generator stream layer by layer.
+        hint.forceGeneratorStreaming = true
+        stream = false
+      } else {
+        // The generator is huge (edit 2509's 17 GiB): it needs the whole card as its
+        // window, so the encoder has to step aside.
+        stream = true
+      }
+    }
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(encoderResidentBudgetBytes >> 20)MB stream=\(stream)")
     }

@@ -220,6 +220,10 @@ public final class ModelImporter {
       && stateDict.keys.contains {
         $0.contains("txtfusion.projector.weight") || $0.contains("text_fusion.projector.weight")
       }
+    let isQwenImage2_1 = stateDict.keys.contains {
+      $0.contains("transformer_blocks.31.img_mlp.gate_layer.")
+        || $0.contains("transformer_blocks.31.img_mlp.gate_up.")
+    }
     let modifier: SamplerModifier
     let modelVersion: ModelVersion
     let inputDim: Int
@@ -471,6 +475,12 @@ public final class ModelImporter {
       isDiffusersFormat = stateDict.keys.contains {
         $0.contains("transformer_blocks.27.attn.to_q.weight")
       }
+    } else if isQwenImage2_1 {
+      modelVersion = .qwenImage2_1
+      modifier = .kontext
+      inputDim = 64
+      expectedTotalAccess = 600
+      isDiffusersFormat = true
     } else {
       throw UnpickleError.tensorNotFound
     }
@@ -536,7 +546,7 @@ public final class ModelImporter {
         throw Error.noTextEncoder
       case .qwenImage, .cosmos2_5_2b:
         throw Error.noTextEncoder
-      case .hiDreamI1, .hiDreamO1:
+      case .hiDreamI1, .hiDreamO1, .qwenImage2_1:
         throw Error.noTextEncoder
       case .zImage:
         throw Error.noTextEncoder
@@ -617,7 +627,7 @@ public final class ModelImporter {
               "\(modelName)_open_clip_vit_bigg14_f16.ckpt")
           case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
             .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-            .qwenImage,
+            .qwenImage2_1, .qwenImage,
             .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
             .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
             fatalError()
@@ -661,7 +671,7 @@ public final class ModelImporter {
               }
             case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
               .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-              .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
+              .hiDreamI1, .hiDreamO1, .qwenImage2_1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
               .flux2,
               .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
               fatalError()
@@ -805,6 +815,9 @@ public final class ModelImporter {
       batchSize = 1
     case .hiDreamO1:
       fatalError()
+    case .qwenImage2_1:
+      conditionalLength = 4096
+      batchSize = 1
     case .qwenImage:
       conditionalLength = 3854
       batchSize = 1
@@ -899,7 +912,7 @@ public final class ModelImporter {
         case .svdI2v:
           vectors = [graph.variable(.CPU, .WC(batchSize, 768), of: FloatType.self)]
         case .wurstchenStageC, .wurstchenStageB, .pixart, .sd3, .sd3Large, .auraflow, .flux1,
-          .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b,
+          .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage2_1, .qwenImage, .cosmos2_5_2b,
           .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3,
           .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
           vectors = []
@@ -1006,6 +1019,13 @@ public final class ModelImporter {
           }
       case .hiDreamO1:
         fatalError()
+      case .qwenImage2_1:
+        cArr =
+          [graph.variable(.CPU, .NHWC(1, 64 * 64, 1, 128), of: FloatType.self)]
+          + (0..<5).map { _ in graph.variable(.CPU, .WC(1, 4096), of: FloatType.self) }
+          + (0..<64).map { _ in
+            graph.variable(.CPU, .NHWC(1, 132, 32, 128), of: FloatType.self)
+          }
       case .qwenImage:
         cArr =
           [
@@ -1310,6 +1330,14 @@ public final class ModelImporter {
           timesteps: 1, layers: (16, 32), outputTimesteps: false)
       case .hiDreamO1:
         fatalError()
+      case .qwenImage2_1:
+        (unetMapper, unet) = QwenImage2_1(
+          FloatType.self, batchSize: 1, height: 64, width: 64, prefixLength: 132,
+          channels: 4096, layers: 32, usesFlashAttention: .scaleMerged)
+        (unetFixedMapper, unetFixed) = QwenImage2_1Fixed(
+          FloatType.self, batchSize: 1, textLength: 128, referenceLength: 4, timesteps: 1,
+          channels: 4096, layers: 32, segments: [(128, false), (4, true)],
+          usesFlashAttention: .scaleMerged)
       case .qwenImage:
         (unetMapper, unet) = QwenImage(
           batchSize: 1, height: 64, width: 64, textLength: 128, referenceSequenceLength: 0,
@@ -1509,6 +1537,14 @@ public final class ModelImporter {
         tEmb = nil
       case .hiDreamO1:
         fatalError()
+      case .qwenImage2_1:
+        crossattn = [
+          graph.variable(.CPU, .HWC(1, 128, 4096), of: FloatType.self),
+          graph.variable(.CPU, .WC(2, 256), of: FloatType.self),
+          graph.variable(.CPU, .NHWC(1, 132, 1, 128), of: FloatType.self),
+          graph.variable(.CPU, .WC(4, 64), of: FloatType.self),
+        ]
+        tEmb = nil
       case .qwenImage:
         crossattn =
           [
@@ -1746,6 +1782,15 @@ public final class ModelImporter {
             stateDict[String(key.dropFirst(6))] = value
           }
         }
+      } else if modelVersion == .qwenImage2_1 {
+        // Remove the model.diffusion_model / model prefix.
+        for (key, value) in stateDict {
+          if key.hasPrefix("model.diffusion_model.") {
+            stateDict[String(key.dropFirst(22))] = value
+          } else if key.hasPrefix("model.") {
+            stateDict[String(key.dropFirst(6))] = value
+          }
+        }
       }
       // In case it is not on high performance device and it is SDXL model, read the parameters directly from the mapping.
       if let unetReader = unetReader {
@@ -1822,6 +1867,24 @@ public final class ModelImporter {
             UNetMappingFixed = unetFixedMapper(.generativeModels)
             modelPrefix = "stage_c"
             modelPrefixFixed = "stage_c_fixed"
+          case .qwenImage2_1:
+            let inputs: [DynamicGraph.Tensor<FloatType>] =
+              [xTensor] + (tEmb.map { [$0] } ?? []) + cArr
+            unet.compile(inputs: inputs)
+            unetFixed.compile(inputs: crossattn)
+            var mapping = unetMapper(.diffusers)
+            // ComfyUI files pack the gate and up projections as one tensor, gate first.
+            for i in 0..<32 {
+              let prefix = "transformer_blocks.\(i).img_mlp"
+              guard let gate = mapping["\(prefix).gate_layer.weight"],
+                let up = mapping["\(prefix).proj.weight"]
+              else { continue }
+              mapping["\(prefix).gate_up.weight"] = ModelWeightElement(Array(gate) + Array(up))
+            }
+            UNetMapping = mapping
+            UNetMappingFixed = unetFixedMapper(.diffusers)
+            modelPrefix = "dit"
+            modelPrefixFixed = "dit"
           case .pixart, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_14b, .wan21_1_3b, .hiDreamI1,
             .hiDreamO1,
             .wan22_5b, .qwenImage, .cosmos2_5_2b, .auraflow, .zImage, .ernieImage, .flux2,
@@ -2157,6 +2220,10 @@ public final class ModelImporter {
           }
         case .hiDreamO1:
           fatalError()
+        case .qwenImage2_1:
+          if $0.keys.count != 300 {
+            throw Error.tensorWritesFailed
+          }
         case .wan22_5b:
           let count = $0.keys.count
           if count != 986 {
@@ -2447,6 +2514,8 @@ extension ModelImporter {
       }
     case .hiDreamO1:
       textEncoder = nil
+    case .qwenImage2_1:
+      textEncoder = nil
     case .wan22_5b:
       textEncoder = fileNames.first {
         $0.hasSuffix("_umt5_xxl_encoder_f16.ckpt")
@@ -2709,6 +2778,17 @@ extension ModelImporter {
         .init(sigmaMin: 0, sigmaMax: 1, conditionScale: 1_000))
       specification.noiseScalingFactor = 7.5
       specification.paddedTextEncodingLength = 1024
+    case .qwenImage2_1:
+      if specification.textEncoder == nil {
+        specification.textEncoder = "qwen_3_vl_8b_instruct_i8x.ckpt"
+      }
+      if specification.autoencoder == nil {
+        specification.autoencoder = "qwen_image_2.1_vae_f16.ckpt"
+      }
+      specification.highPrecisionAutoencoder = true
+      specification.objective = .u(conditionScale: 1000)
+      // For Qwen Image 2.1, the hires fix trigger scale is 5/3 of the finetune scale.
+      specification.hiresFixScale = (finetuneScale * 5 + 1) / 3
     case .qwenImage:
       if specification.textEncoder == nil {
         specification.textEncoder = "qwen_2.5_vl_7b_q8p.ckpt"

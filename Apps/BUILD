@@ -109,3 +109,18 @@ swift_binary(
         ":DrawThingsCLILib",
     ],
 )
+
+swift_binary(
+    name = "Qwen21Smoke",
+    srcs = glob(["Qwen21Smoke/*.swift"]),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//Libraries/DataModels",
+        "//Libraries/GRPC:GRPCServer",
+        "//Libraries/ImageGenerator",
+        "//Libraries/ModelZoo",
+        "//Libraries/RemoteImageGenerator",
+        "//Libraries/SwiftDiffusion",
+        "@s4nnc//nnc",
+    ],
+)

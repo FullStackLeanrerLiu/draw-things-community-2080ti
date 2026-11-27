@@ -1227,7 +1227,7 @@ extension ModelPreloader {
     -> [DynamicGraph.Tensor<FloatType>]
   {
     if (mode == .preload || mode == .yes) && isEnabled {
-      textModel = x.1[0]
+      if x.1.count > 0 { textModel = x.1[0] }
       textEncoderFilePaths = textEncoder.filePaths
       textEncoderVersion = textEncoder.version
       textEncoderIsCfgEnabled = textEncoder.isCfgEnabled

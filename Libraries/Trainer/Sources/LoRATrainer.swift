@@ -123,6 +123,8 @@ public struct LoRATrainer {
           return "hunyuan_video_vae_f16.ckpt"
         case .qwenImage:
           return "qwen_image_vae_f16.ckpt"
+        case .qwenImage2_1:
+          return "qwen_image_2.1_vae_f16.ckpt"
         case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
           return "flux_2_vae_f16.ckpt"
         case .krea2:
@@ -153,7 +155,7 @@ public struct LoRATrainer {
           return "open_clip_vit_bigg14_f16.ckpt"
         case .hunyuanVideo:
           return "llava_llama_3_8b_v1.1_q8p.ckpt"
-        case .qwenImage:
+        case .qwenImage, .qwenImage2_1:
           fatalError()
         // return "qwen_2.5_vl_7b_f16.ckpt" commented out in case it wont impact production usage.
         case .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
@@ -2004,7 +2006,7 @@ public struct LoRATrainer {
         ]
       case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage,
+        .qwenImage, .qwenImage2_1,
         .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
         .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         fatalError()
@@ -2070,7 +2072,7 @@ public struct LoRATrainer {
           case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
             .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
             .hiDreamO1,
-            .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+            .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
             .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
             fatalError()
           }
@@ -6386,7 +6388,7 @@ public struct LoRATrainer {
         unetLoRAMapping = LoRAMapping.SDUNetXLSSD1B
       case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage,
+        .qwenImage, .qwenImage2_1,
         .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
         .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         fatalError()
@@ -6471,7 +6473,7 @@ public struct LoRATrainer {
               }
             case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
               .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-              .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
+              .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
               .flux2,
               .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
               fatalError()
@@ -6672,7 +6674,7 @@ public struct LoRATrainer {
         c = graph.variable(.GPU(0), .WC(1, 2560), of: FloatType.self)
       case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage,
+        .qwenImage, .qwenImage2_1,
         .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
         .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         fatalError()
@@ -6869,7 +6871,7 @@ public struct LoRATrainer {
         case .longcatVideoAvatar1_5:
           fatalError()
         case .v1, .v2, .kandinsky21, .svdI2v, .pixart, .auraflow, .flux1, .hunyuanVideo,
-          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b,
+          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b,
           .zImage,
           .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3:
           embeddingName = ("string_to_param", "string_to_param")
@@ -7161,7 +7163,7 @@ public struct LoRATrainer {
                 injectedEmbeddings.append(injectedEmbedding1)
               case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
                 .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-                .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
+                .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
                 .flux2,
                 .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
                 fatalError()
@@ -7303,7 +7305,7 @@ public struct LoRATrainer {
               }
             case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
               .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-              .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
+              .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
               .flux2,
               .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
               fatalError()
@@ -7409,7 +7411,7 @@ public struct LoRATrainer {
               }
             case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
               .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-              .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
+              .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage,
               .flux2,
               .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
               fatalError()
