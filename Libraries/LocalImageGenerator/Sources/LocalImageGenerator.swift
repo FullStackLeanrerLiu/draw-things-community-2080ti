@@ -3888,8 +3888,12 @@ extension LocalImageGenerator {
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
         let loraVersion = LoRAZoo.versionForModel(file)
+        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
+        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
+        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          modelVersion == loraVersion || refinerVersion == loraVersion
+          LoRAZoo.specificationForModel(file) == nil
+            || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
         else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
@@ -5309,8 +5313,12 @@ extension LocalImageGenerator {
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
         let loraVersion = LoRAZoo.versionForModel(file)
+        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
+        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
+        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          modelVersion == loraVersion || refinerVersion == loraVersion
+          LoRAZoo.specificationForModel(file) == nil
+            || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
         else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
@@ -6358,7 +6366,8 @@ extension LocalImageGenerator {
       guard let file = lora.file else { continue }
       let loraVersion = LoRAZoo.versionForModel(file)
       guard LoRAZoo.isModelDownloaded(file),
-        modelVersion == loraVersion || refinerVersion == loraVersion
+        LoRAZoo.specificationForModel(file) == nil
+          || modelVersion == loraVersion || refinerVersion == loraVersion
           || (modelVersion == .kandinsky21 && loraVersion == .v1)
       else { continue }
       if let alternativeDecoder = LoRAZoo.alternativeDecoderForModel(file) {
@@ -6425,7 +6434,8 @@ extension LocalImageGenerator {
       guard let file = lora.file else { continue }
       let loraVersion = LoRAZoo.versionForModel(file)
       guard LoRAZoo.isModelDownloaded(file),
-        modelVersion == loraVersion || refinerVersion == loraVersion
+        LoRAZoo.specificationForModel(file) == nil
+          || modelVersion == loraVersion || refinerVersion == loraVersion
           || (modelVersion == .kandinsky21 && loraVersion == .v1)
       else { continue }
       if let alternativeDecoder = LoRAZoo.alternativeDecoderForModel(file) {
@@ -6824,8 +6834,12 @@ extension LocalImageGenerator {
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
         let loraVersion = LoRAZoo.versionForModel(file)
+        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
+        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
+        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          modelVersion == loraVersion || refinerVersion == loraVersion
+          LoRAZoo.specificationForModel(file) == nil
+            || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
         else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
@@ -7740,8 +7754,12 @@ extension LocalImageGenerator {
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
         let loraVersion = LoRAZoo.versionForModel(file)
+        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
+        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
+        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          modelVersion == loraVersion || refinerVersion == loraVersion
+          LoRAZoo.specificationForModel(file) == nil
+            || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
         else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {

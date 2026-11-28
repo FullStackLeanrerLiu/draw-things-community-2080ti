@@ -2594,7 +2594,18 @@ public struct ModelZoo: DownloadZoo {
   // These are only the hit if everything else fails.
   public static var fallbackMapping: [String: Specification] = [:]
 
+
+  /// Clients (and older configs) hand us host paths such as
+  /// "/home/tom/Documents/DrawThings/Models/qwen_image_2.1_turbo_i4x.ckpt". Every lookup in
+  /// this file is keyed by the bare file name, so a path silently misses the specification
+  /// table and callers fall back to ModelZoo.defaultSpecification. Normalize once, here.
+  static func normalizedModelFileName(_ name: String) -> String {
+    guard name.contains("/") else { return name }
+    return String(name.split(separator: "/").last ?? "")
+  }
+
   public static func specificationForModel(_ name: String) -> Specification? {
+    let name = normalizedModelFileName(name)
     if let override = overrideMapping[name] {
       return override
     }
@@ -2680,6 +2691,7 @@ public struct ModelZoo: DownloadZoo {
   }
 
   public static func filePathForModelDownloaded(_ name: String) -> String {
+    let name = normalizedModelFileName(name)
     guard let externalUrl = externalUrls.first else {
       return internalFilePathForModelDownloaded(name)
     }
@@ -2762,6 +2774,7 @@ public struct ModelZoo: DownloadZoo {
   }
 
   public static func isModelDownloaded(_ name: String, memorizedBy: Set<String>) -> Bool {
+    let name = normalizedModelFileName(name)
     guard !memorizedBy.contains(name) else {
       return true
     }

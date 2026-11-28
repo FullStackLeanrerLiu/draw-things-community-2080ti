@@ -211,6 +211,7 @@ public struct LoRAZoo: DownloadZoo {
   }
 
   public static func filePathForModelDownloaded(_ name: String) -> String {
+    let name = ModelZoo.normalizedModelFileName(name)
     return ModelZoo.filePathForModelDownloaded(name)
   }
 
@@ -278,6 +279,7 @@ public struct LoRAZoo: DownloadZoo {
   }
 
   public static func isModelDownloaded(_ name: String, memorizedBy: Set<String>) -> Bool {
+    let name = ModelZoo.normalizedModelFileName(name)
     return ModelZoo.isModelDownloaded(name, memorizedBy: memorizedBy)
   }
 
@@ -306,6 +308,7 @@ public struct LoRAZoo: DownloadZoo {
   public static var fallbackMapping: [String: Specification] = [:]
 
   public static func specificationForModel(_ name: String) -> Specification? {
+    let name = ModelZoo.normalizedModelFileName(name)
     if let override = overrideMapping[name] {
       return override
     }
