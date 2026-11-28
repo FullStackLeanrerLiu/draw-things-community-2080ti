@@ -53,12 +53,14 @@ public enum ResidencyPolicy {
   private final class PipelineHint: @unchecked Sendable {
     static let shared = PipelineHint()
     var generatorBytes: UInt64 = 0
+    var generatorFilePaths: [String] = []
     var forceGeneratorStreaming = false
   }
 
   /// Call once per request, before the text encoder is created.
   public static func preparePipeline(generatorFilePaths: [String]) {
     let hint = PipelineHint.shared
+    hint.generatorFilePaths = generatorFilePaths
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       for p in generatorFilePaths { print("[RESIDENCY-PATH] in=\(p) bytes=\(checkpointBytes(p))") }
     }
@@ -190,6 +192,56 @@ public enum ResidencyPolicy {
     return residentWeightBudgetBytes
   }
 
+
+  /// Warm the generator weights into page cache, sequentially.
+  ///
+  /// ccv pulls weights tensor by tensor, which measures ~110 MB/s on this disk; the same
+  /// file read in 8 MiB blocks runs at ~425 MB/s. This runs at the exact moment text
+  /// encoding finishes, when the GPU still has the conditioning to chew on and the disk
+  /// has nothing else to do, so the following generator load finds its tensors in memory.
+  /// DT_WEIGHT_PREFETCH=0 turns it off; DT_WEIGHT_PREFETCH=1 forces it for small models too.
+  static func warmGeneratorWeights() {
+    #if canImport(Glibc)
+    let paths = PipelineHint.shared.generatorFilePaths
+    guard !paths.isEmpty else { return }
+    let forced = ProcessInfo.processInfo.environment["DT_WEIGHT_PREFETCH"] == "1"
+    let disabled = ProcessInfo.processInfo.environment["DT_WEIGHT_PREFETCH"] == "0"
+    if disabled && !forced { return }
+    let trace = ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil
+    for path in paths {
+      let fm = FileManager.default
+      let blobs = path + "-tensordata"
+      let source = fm.fileExists(atPath: blobs) ? blobs : path
+      guard let attrs = try? fm.attributesOfItem(atPath: source),
+        let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0
+      else { continue }
+      // Small checkpoints are read in a handful of tensors anyway; do not pay for them.
+      if size < 1 << 30 && !forced { continue }
+      let start = Date()
+      let fd = open(source, O_RDONLY)
+      guard fd >= 0 else { continue }
+      defer { close(fd) }
+      let block = 8 << 20
+      guard let buffer = malloc(block) else { continue }
+      defer { free(buffer) }
+      var total = 0
+      while true {
+        let n = read(fd, buffer, block)
+        if n <= 0 { break }
+        total += n
+      }
+      let seconds = Date().timeIntervalSince(start)
+      if trace {
+        let mb = total >> 20
+        let mbps = seconds > 0 ? Int(Double(mb) / seconds) : mb
+        print(
+          "[PREFETCH] \((source as NSString).lastPathComponent) \(mb)MB in \(String(format: "%.1f", seconds))s (\(mbps)MB/s)"
+        )
+      }
+    }
+    #endif
+  }
+
   /// 文本编码结束后的模型保留策略。
   /// 12 GB 卡上 12.5 GiB 的 qwen 文本塔一旦驻留就再也放不下 17 GiB 的 DiT，
   /// 而 conditioning 在 textEncoded 那一刻已经冻结，模型没有继续驻留的理由。
@@ -201,6 +253,7 @@ public enum ResidencyPolicy {
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] release encoder models=\(models.count)")
     }
+    warmGeneratorWeights()
     return []
   }
 
