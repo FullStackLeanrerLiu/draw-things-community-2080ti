@@ -695,7 +695,7 @@ extension UNetFromNNC {
       graph, of: lora.map { $0.file }, modelFile: filePath)
     let isLoHa = lora.contains { $0.isLoHa }
     var configuration = LoRANetworkConfiguration(rank: rankOfLoRA, scale: 1, highPrecision: false)
-    let externalOnDemandPartially = externalOnDemandPartially(
+    var externalOnDemandPartially = externalOnDemandPartially(
       version: version, memoryCapacity: deviceProperties.memoryCapacity,
       externalOnDemand: externalOnDemand,
       isPartialOffloadPreferred: deviceProperties.isPartialOffloadPreferred)
@@ -2104,9 +2104,19 @@ extension UNetFromNNC {
       filePath: filePath,
       workspaceBytes: ResidencyPolicy.workspaceEstimateBytes(
         width: startWidth * tileScaleFactor, height: startHeight * tileScaleFactor))
+    // Full external-on-demand silently disables the partial-offload path below (its guard
+    // requires externalOnDemand == false), while ccv still reserves every parameter tensor
+    // even when the bytes are read lazily. On a card smaller than the checkpoint that walks
+    // straight into the VRAM guard, so prefer partial offload: keep the graph, let the
+    // selected weights live in host memory and be copied in per use.
+    if externalOnDemandResolved {
+      externalOnDemandPartially = true
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] generator exceeds budget -> partial offload preferred")
+      }
+    }
     let externalData: DynamicGraph.Store.Codec =
-      externalOnDemandResolved
-      ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+      .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let loadedFromWeightsCache = weightsCache.detach(filePath, to: unet.unwrapped.parameters)
 
     func shouldOffload(name: String) -> Bool {
@@ -2115,6 +2125,11 @@ extension UNetFromNNC {
       }
       guard name.hasSuffix("-0]") else {  // Only weights, not bias.
         return false
+      }
+      // Escape hatch for cards far below the checkpoint size: offload every weight tensor
+      // instead of only the attention/FFN projections the table below knows about.
+      if let offloadAll = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"], offloadAll != "0" {
+        return true
       }
       // These are generic for MMDiT.
       if name.contains("c_q") || name.contains("c_k") || name.contains("c_v")  // context q, k, v projection
