@@ -2109,14 +2109,16 @@ extension UNetFromNNC {
     // even when the bytes are read lazily. On a card smaller than the checkpoint that walks
     // straight into the VRAM guard, so prefer partial offload: keep the graph, let the
     // selected weights live in host memory and be copied in per use.
-    if externalOnDemandResolved {
+    let offloadAllWeights = (ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] ?? "0") != "0"
+    if externalOnDemandResolved && offloadAllWeights {
       externalOnDemandPartially = true
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
         print("[RESIDENCY] generator exceeds budget -> partial offload preferred")
       }
     }
     let externalData: DynamicGraph.Store.Codec =
-      .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+      externalOnDemandResolved && !offloadAllWeights
+      ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     let loadedFromWeightsCache = weightsCache.detach(filePath, to: unet.unwrapped.parameters)
 
     func shouldOffload(name: String) -> Bool {
