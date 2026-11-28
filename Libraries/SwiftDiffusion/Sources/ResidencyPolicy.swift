@@ -179,6 +179,11 @@ public enum ResidencyPolicy {
       // The generator (DiT) cannot fit next to a resident encoder, and the conditioning it
       // produces is frozen the moment text encoding ends: reserve a stream window for the
       // DiT and let the encoder stream its own weights back out instead of pinning 8.6 GiB.
+      // Full-budget residency was measured at 25.9s encode (+15s saved) but the encoder
+      // graph still holds VRAM when the DiT starts allocating, so 8750MB encoder +
+      // activations hit [VRAM-STOP] at 10.79GB on a 10.2GB cap. The 15s is not worth an
+      // abort: keep the windowed budget (streaming) until the encoder graph is torn down
+      // explicitly before DiT allocation.
       let window = min(UInt64(4096) * 1_048_576, residentWeightBudgetBytes / 2)
       return residentWeightBudgetBytes > window ? residentWeightBudgetBytes - window : 0
     }

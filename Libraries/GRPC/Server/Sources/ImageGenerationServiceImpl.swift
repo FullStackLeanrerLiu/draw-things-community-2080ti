@@ -355,6 +355,14 @@ public final class ImageGenerationServiceImpl: ImageGenerationServiceProvider {
     let perf = PerfStageTracker()
     // --- END PERF instrumentation ---
     let model = configuration.model ?? ""
+    // Opt-in: measured on 2509 it costs ~13s on a cold start (it competes with the encoder
+    // for the same disk) and only helps when the file still fits in page cache afterwards.
+    if ProcessInfo.processInfo.environment["DT_WEIGHT_PREFETCH"] == "1" {
+      if !model.isEmpty { ModelZoo.prefetchWeightsIntoPageCache(model) }
+      for lora in configuration.loras where !(lora.file ?? "").isEmpty {
+        ModelZoo.prefetchWeightsIntoPageCache(lora.file!)
+      }
+    }
     let sizeDescription = "\(configuration.startWidth * 64)x\(configuration.startHeight * 64)"
     let override = request.override
     let jsonDecoder = JSONDecoder()

@@ -1,6 +1,9 @@
 import DataModels
 import Diffusion
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#endif
 
 public struct FailableDecodable<T: Decodable>: Decodable {
   public let value: T?
@@ -2599,6 +2602,26 @@ public struct ModelZoo: DownloadZoo {
   /// "/home/tom/Documents/DrawThings/Models/qwen_image_2.1_turbo_i4x.ckpt". Every lookup in
   /// this file is keyed by the bare file name, so a path silently misses the specification
   /// table and callers fall back to ModelZoo.defaultSpecification. Normalize once, here.
+  /// Pull a checkpoint's weight blobs into page cache ahead of the read that needs them.
+  ///
+  /// A cold DiT load through ccv's per-tensor on-demand path runs at ~110 MB/s, while the
+  /// same file read sequentially hits 425 MB/s. The text-encode stage leaves tens of seconds
+  /// in which the disk is idle, so readahead there is free wall time.
+  public static func prefetchWeightsIntoPageCache(_ file: String) {
+    #if canImport(Glibc)
+    let fm = FileManager.default
+    let blobs = file + "-tensordata"
+    let path = fm.fileExists(atPath: blobs) ? blobs : file
+    guard let attrs = try? fm.attributesOfItem(atPath: path),
+      let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0
+    else { return }
+    let fd = open(path, O_RDONLY)
+    guard fd >= 0 else { return }
+    _ = posix_fadvise(fd, 0, off_t(size), POSIX_FADV_WILLNEED)
+    close(fd)
+    #endif
+  }
+
   static func normalizedModelFileName(_ name: String) -> String {
     guard name.contains("/") else { return name }
     return String(name.split(separator: "/").last ?? "")
