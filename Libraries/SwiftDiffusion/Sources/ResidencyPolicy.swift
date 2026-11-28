@@ -205,7 +205,7 @@ public enum ResidencyPolicy {
     let budget = encoderResidentBudgetBytes
     let stream = bytes > budget
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(budget >> 20)MB stream=\(stream)")
+      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(budget >> 20)MB stream=\(stream) paths=\(filePaths.map { ($0 as NSString).lastPathComponent })")
     }
     return stream
   }

@@ -2314,7 +2314,7 @@ extension TextEncoder {
               externalStore: TensorData.externalStore(filePath: filePaths[1])
             ) {
               $0.read(
-                "vit", model: vit, codec: [.q8p, .q6p, .q4p, .ezm7, .jit, externalData])
+                "vit", model: vit, codec: [.q8p, .q6p, .q4p, .ezm7, .i8x, .jit, externalData])
             }
           }
           var c = vit(inputs: input, rotTensor)[0].as(of: FloatType.self)
@@ -2521,7 +2521,7 @@ extension TextEncoder {
         externalStore: TensorData.externalStore(filePath: filePaths[0])
       ) { store in
         store.read(
-          "text_model", model: textModel, codec: [.q8p, .q6p, .q4p, .ezm7, .jit, externalData])
+          "text_model", model: textModel, codec: [.q8p, .q6p, .q4p, .ezm7, .i8x, .jit, externalData])
       }
     }
     if filePaths.count > 1, tokenLength > 64 {

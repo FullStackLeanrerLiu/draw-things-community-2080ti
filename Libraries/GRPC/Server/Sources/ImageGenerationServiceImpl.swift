@@ -347,6 +347,9 @@ public final class ImageGenerationServiceImpl: ImageGenerationServiceProvider {
     logger.info(
       "Received image processing request with configuration steps: \(configuration.steps)"
     )
+    logger.info(
+      "[MODEL-RESOLVE] model='\(configuration.model ?? "nil")' loras=\(configuration.loras.count) files=\(configuration.loras.map { $0.file ?? "nil" }) weights=\(configuration.loras.map { $0.weight })"
+    )
     // --- PERF instrumentation: stage timing ---
     let requestStart = Date()
     let perf = PerfStageTracker()
