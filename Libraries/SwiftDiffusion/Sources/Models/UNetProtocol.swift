@@ -2109,7 +2109,13 @@ extension UNetFromNNC {
     // even when the bytes are read lazily. On a card smaller than the checkpoint that walks
     // straight into the VRAM guard, so prefer partial offload: keep the graph, let the
     // selected weights live in host memory and be copied in per use.
-    let offloadAllWeights = (ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] ?? "0") != "0"
+    // Auto: a generator that does not fit the weight budget is partly offloaded, one that
+    // fits is pinned as before. DT_DIT_OFFLOAD_ALL stays as a manual override (=1 forces
+    // partial offload even for a small DiT, =0 forces plain on-demand streaming).
+    let offloadAllWeights: Bool = {
+      if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
+      return externalOnDemandResolved
+    }()
     if externalOnDemandResolved && offloadAllWeights {
       externalOnDemandPartially = true
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
@@ -2128,9 +2134,9 @@ extension UNetFromNNC {
       guard name.hasSuffix("-0]") else {  // Only weights, not bias.
         return false
       }
-      // Escape hatch for cards far below the checkpoint size: offload every weight tensor
-      // instead of only the attention/FFN projections the table below knows about.
-      if let offloadAll = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"], offloadAll != "0" {
+      // Cards far below the checkpoint size: offload every weight tensor instead of only the
+      // attention/FFN projections the table below knows about (auto when the DiT does not fit).
+      if offloadAllWeights {
         return true
       }
       // These are generic for MMDiT.
