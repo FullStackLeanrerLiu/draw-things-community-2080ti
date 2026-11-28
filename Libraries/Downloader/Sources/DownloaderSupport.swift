@@ -1,6 +1,17 @@
-import CryptoKit
-import Darwin
+#if canImport(CryptoKit)
+  import CryptoKit
+#else
+  import Crypto
+#endif
+#if canImport(Darwin)
+  import Darwin
+#else
+  import Glibc
+#endif
 import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 
 public struct URLDownloadProbe {
   public let expectedLength: Int64

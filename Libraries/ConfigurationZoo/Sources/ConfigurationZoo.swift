@@ -2,6 +2,9 @@ import DataModels
 import Dflat
 import Diffusion
 import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 import ModelZoo
 import ScriptDataModels
 

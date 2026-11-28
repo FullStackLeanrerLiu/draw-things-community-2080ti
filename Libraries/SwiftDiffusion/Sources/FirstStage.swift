@@ -1,5 +1,6 @@
 import Atomics
 import Dispatch
+import Foundation
 import NNC
 
 public enum MemoryCapacity {
@@ -230,6 +231,9 @@ extension FirstStage {
       scaleFactorZ = 1
     case .hiDreamO1:
       scaleFactor = 32
+      scaleFactorZ = 1
+    case .qwenImage2_1:
+      scaleFactor = 16
       scaleFactorZ = 1
     case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .qwenImage, .krea2, .cosmos2_5_2b,
       .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5:
@@ -512,10 +516,48 @@ extension FirstStage {
         }
       }
       outputChannels = 3
+    case .qwenImage2_1:
+      let height = tiledDecoding ? decodingTileSize.height : startHeight
+      let width = tiledDecoding ? decodingTileSize.width : startWidth
+      // The qwen VAE attention block sits at latent resolution, i.e. width*height is
+      // 1024..4096, far below the 256*176 threshold other versions use, so the flash
+      // path was never selected and the mid-block ran the explicit O(n^2) softmax.
+      // DT_QWEN_VAE_FLASH forces it so the attention cost stops scaling quadratically.
+      let forceVAEFlash = ProcessInfo.processInfo.environment["DT_QWEN_VAE_FLASH"] != nil
+      let decoderUsesFlashAttention =
+        usesFlashAttention && (forceVAEFlash || width * height >= 256 * 176)
+      decoder =
+        existingDecoder
+        ?? QwenImage2_1Decoder(
+          channels: [1152, 1152, 576, 288, 144], height: height, width: width,
+          highPrecisionKeysAndValues: highPrecisionKeysAndValues,
+          usesFlashAttention: decoderUsesFlashAttention,
+          format: deviceProperties.isNHWCPreferred ? .NHWC : .NCHW)
+      if existingDecoder == nil {
+        // Every other decoder in this file runs with .limit(4). The qwen branch was pinned to
+        // 1, which serialises the conv stack of a 1152-channel VAE on a single stream.
+        let vaeConcurrency =
+          Int(ProcessInfo.processInfo.environment["DT_QWEN_VAE_CONCURRENCY"] ?? "") ?? 1
+        decoder.maxConcurrency = .limit(vaeConcurrency)
+        if highPrecision {
+          decoder.compile(
+            inputs: DynamicGraph.Tensor<Float>(
+              from: z[0..<1, 0..<height, 0..<width, 0..<64].copied()))
+        } else {
+          decoder.compile(inputs: z[0..<1, 0..<height, 0..<width, 0..<64].copied())
+        }
+        graph.openStore(
+          filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
+        ) {
+          $0.read("decoder", model: decoder, codec: [.jit, externalData])
+        }
+      }
+      outputChannels = 4
+      causalAttentionMask = nil
     case .wan21_1_3b, .wan21_14b, .qwenImage, .krea2, .cosmos2_5_2b,
       .longcatVideoAvatar1_5:
       let startDepth =
-        version == .qwenImage || version == .krea2 || version == .cosmos2_5_2b ? 1 : shape[0]
+        version == .qwenImage || version == .qwenImage2_1 || version == .krea2 || version == .cosmos2_5_2b ? 1 : shape[0]
       var startWidth = tiledDecoding ? decodingTileSize.width : startWidth
       var startHeight = tiledDecoding ? decodingTileSize.height : startHeight
       let sizeLimit: Int
@@ -1317,6 +1359,9 @@ extension FirstStage {
     case .hiDreamO1:
       scaleFactor = 32
       scaleFactorZ = 1
+    case .qwenImage2_1:
+      scaleFactor = 16
+      scaleFactorZ = 1
     case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .qwenImage, .krea2, .cosmos2_5_2b,
       .seedvr2_3b, .seedvr2_7b, .longcatVideoAvatar1_5:
       scaleFactor = 8
@@ -1497,10 +1542,50 @@ extension FirstStage {
         }
       }
       outputChannels = 32
+    case .qwenImage2_1:
+      let height = (tiledEncoding ? encodingTileSize.height : startHeight) * 16
+      let width = (tiledEncoding ? encodingTileSize.width : startWidth) * 16
+      let encoderUsesFlashAttention =
+        usesFlashAttention && (width / 16) * (height / 16) >= 256 * 176
+      var rgba = graph.variable(.GPU(0), .NHWC(shape[0], shape[1], shape[2], 4), of: FloatType.self)
+      rgba.full(1)
+      if shape[3] == 4 {
+        rgba[0..<shape[0], 0..<shape[1], 0..<shape[2], 0..<3] =
+          x[0..<shape[0], 0..<shape[1], 0..<shape[2], 1..<4]
+        rgba[0..<shape[0], 0..<shape[1], 0..<shape[2], 3..<4] =
+          x[0..<shape[0], 0..<shape[1], 0..<shape[2], 0..<1] * 2 - 1
+      } else {
+        rgba[0..<shape[0], 0..<shape[1], 0..<shape[2], 0..<3] = x
+      }
+      x = rgba
+      shape[3] = 4
+      encoder =
+        existingEncoder
+        ?? QwenImage2_1Encoder(
+          channels: [96, 192, 384, 768, 768], height: height, width: width,
+          usesFlashAttention: encoderUsesFlashAttention,
+          format: deviceProperties.isNHWCPreferred ? .NHWC : .NCHW)
+      if existingEncoder == nil {
+        encoder.maxConcurrency = .limit(1)
+        if highPrecision {
+          encoder.compile(
+            inputs: DynamicGraph.Tensor<Float>(
+              from: x[0..<1, 0..<height, 0..<width, 0..<4].copied()))
+        } else {
+          encoder.compile(inputs: x[0..<1, 0..<height, 0..<width, 0..<4].copied())
+        }
+        graph.openStore(
+          filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
+        ) {
+          $0.read("encoder", model: encoder, codec: [.jit, externalData])
+        }
+      }
+      outputChannels = 128
+      causalAttentionMask = nil
     case .wan21_1_3b, .wan21_14b, .qwenImage, .krea2, .cosmos2_5_2b,
       .longcatVideoAvatar1_5:
       let startDepth =
-        version == .qwenImage || version == .krea2 || version == .cosmos2_5_2b
+        version == .qwenImage || version == .qwenImage2_1 || version == .krea2 || version == .cosmos2_5_2b
         ? 1 : (shape[0] - 1) / 4 + 1
       var startWidth = tiledEncoding ? encodingTileSize.width : startWidth
       var startHeight = tiledEncoding ? encodingTileSize.height : startHeight
@@ -1548,7 +1633,7 @@ extension FirstStage {
       if existingEncoder == nil {
         encoder.maxConcurrency = .limit(4)
         let batchSize =
-          version == .qwenImage || version == .krea2 || version == .cosmos2_5_2b ? 1 : batchSize
+          version == .qwenImage || version == .qwenImage2_1 || version == .krea2 || version == .cosmos2_5_2b ? 1 : batchSize
         if highPrecision {
           encoder.compile(
             inputs: DynamicGraph.Tensor<Float>(
@@ -1966,7 +2051,7 @@ extension FirstStage {
   ) -> DynamicGraph.Tensor<T> {
     var pixel = decoder(inputs: z, causalAttentionMask.map { [$0] } ?? [])[0].as(of: T.self)
     if alternativeDecoderVersion == .transparent,
-      version == .qwenImage || version == .krea2 || version == .cosmos2_5_2b
+      version == .qwenImage || version == .qwenImage2_1 || version == .krea2 || version == .cosmos2_5_2b
     {
       // If this is the case, we need to switch alpha channel with rgb channel.
       let shape = pixel.shape

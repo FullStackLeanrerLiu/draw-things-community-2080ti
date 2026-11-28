@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 
 final class URLSessionDownloadTaskResumableDownloaderBackend: NSObject, DownloadBackend {
   private let remoteUrl: URL

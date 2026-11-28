@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 
 final class SegmentedResumableDownloaderBackend: NSObject, DownloadBackend {
   private static let retryDelayNanoseconds: UInt64 = 2_000_000_000

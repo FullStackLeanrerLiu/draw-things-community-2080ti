@@ -1,0 +1,13 @@
+# Vendored CUTLASS headers (include/ only) for ccv's s8 tensor-op GEMM on SM75.
+# Upstream: github.com/NVIDIA/cutlass. No sources, tests or examples are vendored.
+cc_library(
+    name = "cutlass",
+    hdrs = glob([
+        "include/**/*.h",
+        "include/**/*.hpp",
+        "include/**/*.hxx",
+        "include/**/*.inl",
+    ]),
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)

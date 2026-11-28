@@ -46,9 +46,40 @@ public enum ResidencyPolicy {
     #endif
   }()
 
+  /// What the rest of this request needs, so a stage can be judged against the whole
+  /// pipeline instead of against the card alone. The text encoder is the first stage and
+  /// the generator (DiT) is the next one; whichever of the two is larger should be the one
+  /// that streams, because streaming cost scales with the number of bytes touched.
+  private final class PipelineHint: @unchecked Sendable {
+    static let shared = PipelineHint()
+    var generatorBytes: UInt64 = 0
+    var forceGeneratorStreaming = false
+  }
+
+  /// Call once per request, before the text encoder is created.
+  public static func preparePipeline(generatorFilePaths: [String]) {
+    let hint = PipelineHint.shared
+    hint.generatorBytes = generatorFilePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
+    hint.forceGeneratorStreaming = false
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] pipeline generator=\(hint.generatorBytes >> 20)MB")
+    }
+  }
+
+  public static var plannedGeneratorBytes: UInt64 { PipelineHint.shared.generatorBytes }
+
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
   /// 25% of the card stays free for activations, workspace growth and allocator slack.
-  public static var residentWeightBudgetBytes: UInt64 { deviceMemoryBytes * 17 / 20 }
+  /// VRAM kept free for activations, workspace growth and allocator slack.
+  public static let reservedFreeBytes: UInt64 = 1536 * 1_048_576
+
+  /// Residency rule: a stage is read straight from the card whenever its weights plus
+  /// the 1536 MB headroom still fit; otherwise it falls back to host-memory streaming.
+  /// No percentage heuristics: the card either holds the whole stage or it does not.
+  public static var residentWeightBudgetBytes: UInt64 {
+    let total = deviceMemoryBytes
+    return total > reservedFreeBytes ? total - reservedFreeBytes : total / 2
+  }
 
   private static func checkpointBytes(_ path: String) -> UInt64 {
     let fm = FileManager.default
@@ -72,6 +103,16 @@ public enum ResidencyPolicy {
   ) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
+    let hint = PipelineHint.shared
+    if hint.forceGeneratorStreaming, hint.generatorBytes > 0,
+      bytes >= hint.generatorBytes / 2
+    {
+      hint.forceGeneratorStreaming = false
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] generator weights=\(bytes >> 20)MB forced stream (encoder kept resident)")
+      }
+      return true
+    }
     let total = bytes + workspaceBytes
     let stream = total > residentWeightBudgetBytes
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
@@ -92,17 +133,18 @@ public enum ResidencyPolicy {
   /// 1.3 GiB vision tower — and leaves ~0.5 GiB for the DiT, which is a guaranteed stop. Half
   /// the card keeps the encoder fast on small towers (zImage's 4.2 GiB still fits) while
   /// leaving room for the next stage on the big ones.
-  public static var encoderResidentBudgetBytes: UInt64 { deviceMemoryBytes * 7 / 10 }
+  public static var encoderResidentBudgetBytes: UInt64 { residentWeightBudgetBytes }
 
   public static func streamingPreferredForEncoder(filePaths: [String]) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
-    let stream = bytes > encoderResidentBudgetBytes
+    let stream = bytes > residentWeightBudgetBytes
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(encoderResidentBudgetBytes >> 20)MB stream=\(stream)")
+      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(residentWeightBudgetBytes >> 20)MB stream=\(stream)")
     }
     return stream
   }
+
 
   /// Rough activation + workspace footprint for a canvas: ~2 GiB base plus ~2 GiB per
   /// megapixel. Only used for residency, so it deliberately overshoots: overshooting

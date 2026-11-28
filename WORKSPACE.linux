@@ -16,8 +16,8 @@ load("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
 # Pulled directly from the fork via git_repository so the community can build.
 git_repository(
     name = "ccv",
-    commit = "65dbaee9",
-    remote = "https://github.com/FullStackLeanrerLiu/ccv.git",
+    commit = "89e57b0c9a48300247e4521e65c1c8d8be5613a7",
+    remote = "file:///home/tom/gitmirror/ccv.git",
 )
 
 # Keep this ahead of swift_rules_dependencies() so its fallback protobuf pin does not win.
@@ -141,9 +141,8 @@ dflat_deps()
 
 git_repository(
     name = "s4nnc",
-    commit = "40fba933eac7b34b967f97efeedc4b9697f963fe",
-    remote = "https://github.com/liuliu/s4nnc.git",
-    shallow_since = "1787598682 -0400",
+    commit = "1a07f29ce638f57b3468ae2cac9d75c3d59276c9",
+    remote = "file:///home/tom/gitmirror/s4nnc.git",
 )
 
 load("@s4nnc//:deps.bzl", "s4nnc_deps", "s4nnc_extra_deps")
@@ -214,7 +213,7 @@ new_git_repository(
     name = "SwiftPNG",
     build_file = "swift-png.BUILD",
     commit = "b6abadff7bc4cdc152c83e4be19304d2e6d88d66",
-    remote = "https://github.com/kelvin13/swift-png",
+    remote = "file:///home/tom/gitmirror/SwiftPNG.git",
     shallow_since = "1645648674 -0600",
 )
 
@@ -239,7 +238,7 @@ new_git_repository(
     name = "SwiftSystem",
     build_file = "swift-system.BUILD",
     commit = "fbd61a676d79cbde05cd4fda3cc46e94d6b8f0eb",
-    remote = "https://github.com/apple/swift-system.git",
+    remote = "file:///home/tom/gitmirror/SwiftSystem.git",
     shallow_since = "1729316385 -0700",
 )
 

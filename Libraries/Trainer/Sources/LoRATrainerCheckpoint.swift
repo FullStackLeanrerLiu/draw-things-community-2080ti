@@ -65,7 +65,7 @@ extension LoRATrainerCheckpoint {
         case .longcatVideoAvatar1_5:
           fatalError()
         case .v1, .v2, .kandinsky21, .svdI2v, .pixart, .auraflow, .flux1, .hunyuanVideo,
-          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b,
+          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b,
           .zImage,
           .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3:
           $0.write("string_to_param", variable: textEmbedding1)
@@ -103,7 +103,7 @@ extension LoRATrainerCheckpoint {
         modelName = "unet"
       case .sd3, .pixart, .flux1, .sd3Large, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
         .hiDreamO1,
-        .qwenImage, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
+        .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
         .flux2_4b, .ltx2, .ltx2_3:
         modelName = "dit"
       case .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
@@ -134,7 +134,7 @@ extension LoRATrainerCheckpoint {
         case .longcatVideoAvatar1_5:
           fatalError()
         case .v1, .v2, .kandinsky21, .svdI2v, .pixart, .auraflow, .flux1, .hunyuanVideo,
-          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b,
+          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b,
           .zImage,
           .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3:
           store.write("string_to_param", variable: textEmbedding1)
@@ -274,6 +274,12 @@ extension LoRATrainerCheckpoint {
             return ($0, $0)
           })
         modelName = "dit"
+      case .qwenImage2_1:
+        UNetMapping = [Int: Int](
+          uniqueKeysWithValues: (0..<32).map {
+            return ($0, $0)
+          })
+        modelName = "dit"
       case .zImage:
         UNetMapping = [Int: Int](
           uniqueKeysWithValues: (0..<30).map {
@@ -334,7 +340,7 @@ extension LoRATrainerCheckpoint {
         case .longcatVideoAvatar1_5:
           fatalError()
         case .v1, .v2, .kandinsky21, .svdI2v, .pixart, .auraflow, .flux1, .hunyuanVideo,
-          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .cosmos2_5_2b, .wan22_5b,
+          .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b,
           .zImage,
           .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3:
           store.write("string_to_param", tensor: textEmbedding1)
@@ -358,7 +364,7 @@ extension LoRATrainerCheckpoint {
           textModelMapping = LoRAMapping.OpenCLIPTextModel
         case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-          .qwenImage,
+          .qwenImage, .qwenImage2_1,
           .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
           .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
           fatalError()
@@ -478,6 +484,12 @@ extension LoRATrainerCheckpoint {
       case .qwenImage:
         UNetMapping = [Int: Int](
           uniqueKeysWithValues: (0..<60).map {
+            return ($0, $0)
+          })
+        modelName = "dit"
+      case .qwenImage2_1:
+        UNetMapping = [Int: Int](
+          uniqueKeysWithValues: (0..<32).map {
             return ($0, $0)
           })
         modelName = "dit"
