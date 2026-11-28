@@ -27,3 +27,11 @@ common:release --compilation_mode=opt
 
 try-import %workspace%/clang.bazelrc
 try-import %workspace%/.bazelrc.local
+
+# ---- explicit parallelism -------------------------------------------------
+# `nproc` / /proc/cpuinfo can be unavailable or under-report inside the build
+# container, and bazel then falls back to a tiny --jobs. Pin it instead so a
+# rebuild is reproducible: 8 compile actions in flight.
+build --jobs=8
+build --local_cpu_resources=8
+build --local_ram_resources=24576

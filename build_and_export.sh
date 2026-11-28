@@ -62,8 +62,13 @@ if [ ! -e /usr/lib/x86_64-linux-gnu/libomp.so.5 ]; then
   echo "WARNING: libomp.so.5 missing; link will fail"
 fi
 echo "=== bazel build ==="
+# `nproc` is not trustworthy inside the build container (12 cores, but the
+# container may be given 1-2 CPUs); pin the parallelism explicitly.
+BAZEL_JOBS="${BAZEL_JOBS:-8}"
+echo "bazel jobs=$BAZEL_JOBS"
 bazel --batch --output_user_root="${OUTPUT_BASE}" \
   build //Apps:gRPCServerCLI \
+  --jobs="$BAZEL_JOBS" --local_cpu_resources="$BAZEL_JOBS" \
   --keep_going --spawn_strategy=local --compilation_mode=opt \
   --action_env=HOST_C_COMPILER="$CLANG_BIN" \
   --action_env=HOST_CXX_COMPILER="$CLANG_BIN++" \
