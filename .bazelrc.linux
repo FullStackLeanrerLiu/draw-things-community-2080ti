@@ -35,3 +35,8 @@ try-import %workspace%/.bazelrc.local
 build --jobs=8
 build --local_cpu_resources=8
 build --local_ram_resources=24576
+
+# The build image exports a malformed PYTHONWARNINGS (3 fields); python prints an
+# "Invalid -W option" line on stderr, and build_bazel_rules_cuda execute() treats
+# ANY stderr as failure -> every local_config_cuda refetch dies. Override it.
+build --repo_env=PYTHONWARNINGS=ignore
