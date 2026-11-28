@@ -133,14 +133,25 @@ public enum ResidencyPolicy {
   /// 1.3 GiB vision tower — and leaves ~0.5 GiB for the DiT, which is a guaranteed stop. Half
   /// the card keeps the encoder fast on small towers (zImage's 4.2 GiB still fits) while
   /// leaving room for the next stage on the big ones.
-  public static var encoderResidentBudgetBytes: UInt64 { residentWeightBudgetBytes }
+  public static var encoderResidentBudgetBytes: UInt64 {
+    let hint = PipelineHint.shared
+    if hint.generatorBytes > residentWeightBudgetBytes {
+      // The generator (DiT) cannot fit next to a resident encoder, and the conditioning it
+      // produces is frozen the moment text encoding ends: reserve a stream window for the
+      // DiT and let the encoder stream its own weights back out instead of pinning 8.6 GiB.
+      let window = min(UInt64(4096) * 1_048_576, residentWeightBudgetBytes / 2)
+      return residentWeightBudgetBytes > window ? residentWeightBudgetBytes - window : 0
+    }
+    return residentWeightBudgetBytes
+  }
 
   public static func streamingPreferredForEncoder(filePaths: [String]) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
-    let stream = bytes > residentWeightBudgetBytes
+    let budget = encoderResidentBudgetBytes
+    let stream = bytes > budget
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(residentWeightBudgetBytes >> 20)MB stream=\(stream)")
+      print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(budget >> 20)MB stream=\(stream)")
     }
     return stream
   }

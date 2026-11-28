@@ -3847,6 +3847,10 @@ extension LocalImageGenerator {
       ModelZoo.autoencoderForModel(file).flatMap {
         ModelZoo.isModelDownloaded($0) ? $0 : nil
       } ?? ImageGeneratorUtils.defaultAutoencoder
+    // Tell the residency policy how big the generator is, so the encoder knows whether it
+    // may stay pinned: a 17 GiB edit DiT leaves no room for both.
+    ResidencyPolicy.preparePipeline(
+      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     // Always enable for Hunyuan.
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
@@ -4313,6 +4317,13 @@ extension LocalImageGenerator {
       } else {
         textImages = image.map { [$0] } ?? []
       }
+      // Kick off an async read-ahead of the DiT + VAE weights *before* the encoder runs.
+      // Text encoding is 2.6-6.4s of GPU work during which the disk is idle; use it to
+      // stage the next two pipeline stages into page cache instead of paying for it later.
+      WeightPrefetch.warm([
+        ModelZoo.filePathForModelDownloaded(file),
+        ModelZoo.filePathForModelDownloaded(autoencoderFile)
+      ])
       let textEncodingCacheKey = TextConditioningCache.shared.key(
         version: "\(modelVersion)",
         encoder: textEncoderFiles, text: text, negativeText: negativeText, loras: potentials,
@@ -5169,7 +5180,8 @@ extension LocalImageGenerator {
     let latentW = max(1, pixelWidth / scale / max(1, imageScaleFactor))
     let latentH = max(1, pixelHeight / scale / max(1, imageScaleFactor))
     // ≈1024×512 result (latent 128×64 = 8192) and above needs tiling on an 11GB SM75 card.
-    if latentW * latentH >= 8192 {
+    let minLatent = ProcessInfo.processInfo.environment["DT_TILE_MIN_LATENT"].flatMap { Int($0) } ?? 8192
+    if latentW * latentH >= minLatent {
       return (true, true)
     }
     return (false, false)

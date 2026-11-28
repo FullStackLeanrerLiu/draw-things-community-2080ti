@@ -146,6 +146,7 @@ extension FirstStage {
   )
     -> (DynamicGraph.Tensor<FloatType>, DynamicGraph.Tensor<Float>?, Model?)
   {
+    let __vaeT0 = Date()
     let shape = x.shape
     let batchSize = shape[0]
     var startHeight = shape[1]
@@ -258,8 +259,19 @@ extension FirstStage {
     )
     // Cut by half because we will * 2 later.
     var decodingTileOverlap = (tiledDecodingConfiguration.tileOverlap * (64 / scaleFactor) + 1) / 2
+    var __forceTile = false
+    if let tileEnv = ProcessInfo.processInfo.environment["DT_DECODE_TILE_LATENT"] {
+      let parts = tileEnv.lowercased().split(separator: "x").compactMap { Int($0) }
+      if parts.count == 2 {
+        decodingTileSize = (0, min(parts[0], startWidth), min(parts[1], startHeight))
+        if let ov = ProcessInfo.processInfo.environment["DT_DECODE_TILE_OVERLAP"].flatMap({ Int($0) }) {
+          decodingTileOverlap = ov
+        }
+        __forceTile = true
+      }
+    }
     var tiledDecoding =
-      tiledDecodingConfiguration.isEnabled
+      (tiledDecodingConfiguration.isEnabled || __forceTile)
       && (startWidth > decodingTileSize.width || startHeight > decodingTileSize.height)
     let externalData: DynamicGraph.Store.Codec =
       externalOnDemand ? .externalOnDemand : .externalData
@@ -1101,6 +1113,11 @@ extension FirstStage {
           0..<outputChannels] =
           partial[0..<1, 0..<shape[1], 0..<shape[2], 0..<outputChannels]
       }
+    }
+    if ProcessInfo.processInfo.environment["DT_VAE_TIMING"] != nil {
+      print(
+        "[VAE-TIMING] version=\(version) latent=\(startWidth)x\(startHeight) tiled=\(tiledDecoding) tile=\(tiledDecoding ? "\(decodingTileSize.width)x\(decodingTileSize.height)/ov\(decodingTileOverlap)" : "-") took=\(String(format: "%.2f", Date().timeIntervalSince(__vaeT0)))s"
+      )
     }
     return (result, nil, decoder)
   }

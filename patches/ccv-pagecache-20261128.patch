@@ -1,0 +1,357 @@
+diff --git a/lib/nnc/ccv_nnc_tensor.c b/lib/nnc/ccv_nnc_tensor.c
+--- a/lib/nnc/ccv_nnc_tensor.c
++++ b/lib/nnc/ccv_nnc_tensor.c
+@@ -1,10 +1,50 @@
+ #include "ccv_nnc.h"
+ #include "ccv_nnc_easy.h"
+ #include "ccv_nnc_internal.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <execinfo.h>
+ #ifdef HAVE_CUDA
+ #include "gpu/ccv_nnc_compat.h"
+ #elif defined(HAVE_MPS)
+ #include "mps/ccv_nnc_mps.h"
++#endif
++
++#ifdef HAVE_CUDA
++// Residency tracer: CCV_VRAM_TRACE=1 logs every GPU tensor allocation / free with
++// its size and the resulting used/free VRAM.  This is how the 11.2 GB box's peak
++// gets attributed to concrete tensors instead of guesses (the text-encode stage
++// peaked at 10.95 GB with only ~300 MB headroom, which is what makes WSL2/WDDM
++// start paging tensors out to host memory).
++static int s_ccv_nnc_vram_trace_inited = 0;
++static int s_ccv_nnc_vram_trace = 0;
++static void _ccv_nnc_vram_trace_log(const char* const op, const size_t size, const ccv_nnc_tensor_param_t params)
++{
++	if (!s_ccv_nnc_vram_trace_inited)
++	{
++		s_ccv_nnc_vram_trace_inited = 1;
++		s_ccv_nnc_vram_trace = getenv("CCV_VRAM_TRACE") ? 1 : 0;
++	}
++	if (!s_ccv_nnc_vram_trace)
++		return;
++	const size_t used_bytes = ccv_nnc_vram_used_bytes();
++	const size_t budget_bytes = ccv_nnc_vram_budget_bytes();
++	fprintf(stderr, "[VRAM-TRACE] %s size=%dMB dtype=0x%x dims=%d,%d,%d,%d used=%dMB budget=%dMB\n",
++		op, (int)(size >> 20), params.datatype, params.dim[0], params.dim[1], params.dim[2], params.dim[3],
++		(int)(used_bytes >> 20), (int)(budget_bytes >> 20));
++	if (getenv("CCV_VRAM_BT") && size >= ((size_t)16 << 20))
++	{
++		void* bt[14];
++		const int n = backtrace(bt, 14);
++		char** const syms = backtrace_symbols(bt, n);
++		if (syms)
++		{
++			for (int i = 1; i < n; i++)
++				fprintf(stderr, "[VRAM-BT] %s\n", syms[i]);
++			ccfree(syms);
++		}
++	}
++}
+ #endif
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -50,9 +90,12 @@
+ 		tensor = (ccv_nnc_tensor_t*)ccmalloc(sizeof(ccv_nnc_tensor_t));
+ 		assert(CCV_TENSOR_GET_DEVICE(params.type) != CCV_COMPUTE_DEVICE_ANY);
+ 		if (size > 0)
++		{
++			ccv_nnc_vram_guard("tensor", size);
+ 			tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+-		else
+-			tensor->data.u8 = 0;
++		} else
++			tensor->data.u8 = 0;
++		_ccv_nnc_vram_trace_log("alloc", size, params);
+ 	} else {
+ 		assert(CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_CPU_MEMORY);
+ 		ccmemalign((void **)&tensor, 64, tensor_hdr_size + size);
+@@ -138,6 +181,11 @@
+ 				tensor->data.u8 = (uint8_t*)ptr;
+ 				int fd = open(filename, O_RDONLY, 0);
+ 				cufileread(fd, offset, tensor->data.u8, size);
++				// weights are in VRAM now; drop the page-cache copy so repeated
++				// container starts stop accumulating 10s of GB of dead cache.
++				#ifdef __linux__
++				posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
++				#endif
+ 				close(fd);
+ 				cumemadvisereadmostly(CCV_TENSOR_GET_DEVICE_ID(params.type), tensor->data.u8, size);
+ 				tensor->type |= CCV_MAPPED_MEM; // This denotes the tensor is mapped to CPU, and would prefer a explicit prefetch call.
+@@ -145,6 +193,11 @@
+ 				tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+ 				int fd = open(filename, O_RDONLY, 0);
+ 				cufileread(fd, offset, tensor->data.u8, size);
++				// weights are in VRAM now; drop the page-cache copy so repeated
++				// container starts stop accumulating 10s of GB of dead cache.
++				#ifdef __linux__
++				posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
++				#endif
+ 				close(fd);
+ 			}
+ 		} else
+@@ -156,7 +209,7 @@
+ 			int fd = open(filename, O_RDONLY, 0);
+ 			void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
+ 			close(fd);
+-			madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
++			madvise(bufptr, size, MADV_SEQUENTIAL);
+ 			tensor->data.u8 = bufptr;
+ 			tensor->type |= CCV_MAPPED_MEM;
+ 		} else
+@@ -179,7 +232,7 @@
+ 			int fd = open(filename, O_RDONLY, 0);
+ 			void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
+ 			close(fd);
+-			madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
++			madvise(bufptr, size, MADV_SEQUENTIAL);
+ 			tensor->data.u8 = bufptr;
+ 			tensor->type |= CCV_MAPPED_MEM;
+ 		} else
+@@ -192,7 +245,7 @@
+ 		int fd = open(filename, O_RDONLY, 0);
+ 		void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
+ 		close(fd);
+-		madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
++		madvise(bufptr, size, MADV_SEQUENTIAL);
+ 		tensor->data.u8 = bufptr;
+ 		tensor->type |= CCV_MAPPED_MEM;
+ 	} else
+@@ -383,7 +436,10 @@
+ 		cuunregister(tensor->data.u8);
+ 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY &&
+ 		!(tensor->type & CCV_NO_DATA_ALLOC)) // If this is GPU memory and it is allocated, free.
++	{
++		_ccv_nnc_vram_trace_log("free", ccv_nnc_tensor_data_size(tensor->info), tensor->info);
+ 		cufree(CCV_TENSOR_GET_DEVICE_ID(tensor->info.type), tensor->data.u8);
++	}
+ #elif defined(HAVE_MPS)
+ 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY &&
+ 		!(tensor->type & CCV_NO_DATA_ALLOC)) // If this is GPU memory and it is allocated, free.
+diff --git a/lib/nnc/gpu/ccv_nnc_compat.cu b/lib/nnc/gpu/ccv_nnc_compat.cu
+--- a/lib/nnc/gpu/ccv_nnc_compat.cu
++++ b/lib/nnc/gpu/ccv_nnc_compat.cu
+@@ -1,4 +1,6 @@
+ #include "ccv_nnc_compat.h"
++#include <stdio.h>
++#include <stdlib.h>
+ #include <cufile.h> // For GPUDirect Storage
+ extern "C" {
+ #include <sys/mman.h>
+@@ -385,6 +387,9 @@
+ 		madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
+ 		cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
+ 		munmap(bufptr, size);
++#ifdef __linux__
++		posix_fadvise(fd, file_offset, size, POSIX_FADV_DONTNEED);
++#endif
+ 		return;
+ 	}
+ 	cuFileRead(file_handle, buf, size, file_offset, 0);
+@@ -578,6 +583,176 @@
+ 	return (ccv_nnc_stream_context_t*)stream_compat;
+ }
+ 
++// ---------------------------------------------------------------------------
++// VRAM budget accounting (SM75 / 11.2 GB box).
++//
++// The resident set (text encoder 8.78 GB + DiT 4.12 GB + VAE 0.66 GB = 13.56 GB)
++// does not fit in 11.0 GB usable VRAM.  When it exceeds, WSL2/WDDM silently
++// pages tensors out to host memory and every later use pays a page-fault round
++// trip -- measured at ~30 MB/s effective (8.7 GB / 283.87 s), which shows up as
++// "100% util, 77 W" and turns a 6 s stage into 280 s.  Nothing in ccv can stop
++// another graph from staying resident, but it can keep an explicit budget so the
++// parts that *can* adapt (INT8 decode-cache admission, per-stage logging) ask
++// first instead of discovering it through paging.
++//
++//   CCV_VRAM_BUDGET_MB : budget in MiB, default = total - 512 MiB headroom.
++//   CCV_VRAM_DIAG=1    : log every guarded site with used/free numbers.
++// ---------------------------------------------------------------------------
++static size_t s_ccv_nnc_vram_total = 0;
++static size_t s_ccv_nnc_vram_budget = 0;
++static int s_ccv_nnc_vram_inited = 0;
++static int s_ccv_nnc_vram_diag = 0;
++
++static void _ccv_nnc_vram_ensure_init(void)
++{
++	if (s_ccv_nnc_vram_inited)
++		return;
++	s_ccv_nnc_vram_inited = 1;
++	size_t free_bytes = 0, total_bytes = 0;
++	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
++		return;
++	s_ccv_nnc_vram_total = total_bytes;
++	const char* const env = getenv("CCV_VRAM_BUDGET_MB");
++	const long long mb = env ? atoll(env) : 0;
++	size_t budget = mb > 0 ? (size_t)mb * 1024 * 1024 : 0;
++	if (!budget)
++		budget = total_bytes > (size_t)512 * 1024 * 1024 ? total_bytes - (size_t)512 * 1024 * 1024 : total_bytes;
++	if (budget > total_bytes)
++		budget = total_bytes;
++	s_ccv_nnc_vram_budget = budget;
++	s_ccv_nnc_vram_diag = getenv("CCV_VRAM_DIAG") ? 1 : 0;
++	fprintf(stderr, "[VRAM] total=%dMB budget=%dMB\n", (int)(total_bytes >> 20), (int)(budget >> 20));
++}
++
++size_t ccv_nnc_vram_used_bytes(void)
++{
++	_ccv_nnc_vram_ensure_init();
++	size_t free_bytes = 0, total_bytes = 0;
++	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
++		return 0;
++	return total_bytes - free_bytes;
++}
++
++size_t ccv_nnc_vram_budget_bytes(void)
++{
++	_ccv_nnc_vram_ensure_init();
++	return s_ccv_nnc_vram_budget;
++}
++
++int ccv_nnc_vram_over_budget(const size_t extra_bytes)
++{
++	_ccv_nnc_vram_ensure_init();
++	if (!s_ccv_nnc_vram_total)
++		return 0;
++	size_t free_bytes = 0, total_bytes = 0;
++	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
++		return 0;
++	const size_t headroom = (size_t)512 * 1024 * 1024;
++	if (extra_bytes + headroom > free_bytes)
++		return 1;
++	return (total_bytes - free_bytes) + extra_bytes > s_ccv_nnc_vram_budget;
++}
++
++void ccv_nnc_vram_report(const char* const site, const size_t need_bytes)
++{
++	_ccv_nnc_vram_ensure_init();
++	size_t free_bytes = 0, total_bytes = 0;
++	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
++		return;
++	const int over = ccv_nnc_vram_over_budget(need_bytes);
++	if (!over && !s_ccv_nnc_vram_diag)
++		return;
++	fprintf(stderr, "[VRAM] %s need=%dMB used=%dMB free=%dMB budget=%dMB %s\n",
++		site, (int)(need_bytes >> 20), (int)((total_bytes - free_bytes) >> 20),
++		(int)(free_bytes >> 20), (int)(s_ccv_nnc_vram_budget >> 20), over ? "OVER" : "ok");
++}
++
++// Hard stop instead of paging.  On WSL2/WDDM an over-committed allocation does not
++// fail with cudaErrorMemoryAllocation: the driver silently evicts resident tensors
++// into host memory, throughput collapses to ~30 MB/s and Windows itself becomes
++// unresponsive (the whole box has to be rebooted).  So the guard refuses up front.
++static int s_ccv_nnc_vram_hard = -1;
++static size_t s_ccv_nnc_vram_cap = 0;
++
++static void _ccv_nnc_vram_hard_init(void)
++{
++	if (s_ccv_nnc_vram_hard >= 0)
++		return;
++	const char* const env = getenv("CCV_VRAM_HARD");
++	s_ccv_nnc_vram_hard = env ? (atoi(env) != 0) : 1;
++	_ccv_nnc_vram_ensure_init();
++	if (!s_ccv_nnc_vram_total)
++	{
++		s_ccv_nnc_vram_hard = 0;
++		return;
++	}
++	const char* const mb = getenv("CCV_VRAM_HARD_MB");
++	const long long cap_mb = mb ? atoll(mb) : 0;
++	if (cap_mb > 0)
++		s_ccv_nnc_vram_cap = (size_t)cap_mb * 1024 * 1024;
++	else
++	{ // Leave 768 MB for the driver / WDDM bookkeeping / the desktop compositor.
++		const size_t reserve = (size_t)768 * 1024 * 1024;
++		s_ccv_nnc_vram_cap = s_ccv_nnc_vram_total > reserve ? s_ccv_nnc_vram_total - reserve : s_ccv_nnc_vram_total;
++	}
++	if (s_ccv_nnc_vram_cap > s_ccv_nnc_vram_total)
++		s_ccv_nnc_vram_cap = s_ccv_nnc_vram_total;
++	fprintf(stderr, "[VRAM] hard guard=%s cap=%dMB (total=%dMB)\n", s_ccv_nnc_vram_hard ? "on" : "off",
++		(int)(s_ccv_nnc_vram_cap >> 20), (int)(s_ccv_nnc_vram_total >> 20));
++}
++
++static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_bytes, const size_t reclaim_bytes)
++{
++	if (need_bytes == 0)
++		return;
++	_ccv_nnc_vram_hard_init();
++	if (!s_ccv_nnc_vram_hard)
++		return;
++	size_t free_bytes = 0, total_bytes = 0;
++	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
++		return;
++	// WDDM paging starts as soon as an allocation can no longer be served from what is
++	// actually free, so the free list is the only hard boundary.  The cap is a *budget*,
++	// not a physical fact: with a resident 8.6 GiB text encoder the card keeps ~1 GiB free,
++	// and the old test aborted a <1 MiB allocation because the accounting said
++	// 10219 > 10200 while 1044 MiB were genuinely free.  Crossing the budget is reported
++	// below and allowed; only crossing physical free is fatal.
++	const size_t headroom = (size_t)512 * 1024 * 1024;
++	const size_t used = total_bytes - free_bytes;
++	// reclaim_bytes is the resident block this call is about to release (the per-stream
++	// workspace pool being replaced).  Charging the outgoing block and the incoming
++	// request at the same time made the first *warm* request look like it needed a whole
++	// extra pool, so the process aborted on its second generation.
++	const size_t used_after = used > reclaim_bytes ? used - reclaim_bytes : 0;
++	const size_t free_after = free_bytes + reclaim_bytes;
++	if (need_bytes + headroom <= free_after)
++	{
++		if (reclaim_bytes > 0)
++			fprintf(stderr, "[VRAM] grow site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB->%ldMB cap=%ldMB\n",
++				(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),
++				(long)(used >> 20), (long)((used_after + need_bytes) >> 20),
++				(long)(free_bytes >> 20), (long)((free_after - need_bytes) >> 20),
++				(long)(s_ccv_nnc_vram_cap >> 20));
++		return;
++	}
++	fprintf(stderr, "[VRAM-STOP] site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB cap=%ldMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
++		(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),
++		(long)(used >> 20), (long)((used_after + need_bytes) >> 20), (long)(free_bytes >> 20),
++		(long)(s_ccv_nnc_vram_cap >> 20));
++	fflush(stderr);
++	// Nothing is over-committed yet, so draining is cheap normally and keeps the WSL
++	// driver from being torn down with queued work still in flight.
++	cudaDeviceSynchronize();
++	abort();
++}
++
++// Public entry point keeps the original two-argument contract; the workspace pool
++// growth path below routes through the reclaim-aware variant instead.
++void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes)
++{
++	_ccv_nnc_vram_guard_impl(site, need_bytes, 0);
++}
++
+ void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const stream_context, const size_t workspace_size, const int mem)
+ {
+ 	if (workspace_size <= 0)
+@@ -599,6 +774,11 @@
+ 		ccv_nnc_stream_context_device_local_t* const device_local = _ccv_nnc_stream_compat_device_local(stream_compat);
+ 		if (device_local->workspace_size >= workspace_size)
+ 			return device_local->workspace;
++		// Growing the persistent per-stream pool is the moment where residency
++		// crosses the budget on this box, so account it here.
++		const size_t prev_workspace = device_local->workspace_size;
++		_ccv_nnc_vram_guard_impl("workspace", workspace_size - prev_workspace, prev_workspace);
++		ccv_nnc_vram_report("workspace", workspace_size);
+ 		int device_id;
+ 		CUDA_ENFORCE(cudaGetDevice(&device_id));
+ 		device_id = cudevicereversemap(device_id);
+@@ -607,6 +787,16 @@
+ 			CUDA_ENFORCE(cudaFree(device_local->workspace));
+ 		device_local->workspace = 0;
+ 		device_local->workspace = cumalloc(device_id, workspace_size);
++		if (!device_local->workspace)
++		{
++			// Otherwise the first kernel touching this workspace writes through NULL, which
++			// shows up as a driver-level fault rather than a diagnosable allocation failure.
++			fprintf(stderr, "[VRAM-FAIL] workspace %ldMB alloc returned NULL (reclaimed %ldMB)\n",
++				(long)(workspace_size >> 20), (long)(prev_workspace >> 20));
++			fflush(stderr);
++			device_local->workspace_size = 0;
++			return 0;
++		}
+ 		if (!device_local->mp_hook)
+ 			device_local->mp_hook = curegmp(device_id, _ccv_nnc_device_local_drain, device_local) + 1;
+ 		return device_local->workspace;
