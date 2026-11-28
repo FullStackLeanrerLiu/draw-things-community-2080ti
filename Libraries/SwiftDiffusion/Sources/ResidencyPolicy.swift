@@ -59,10 +59,13 @@ public enum ResidencyPolicy {
   /// Call once per request, before the text encoder is created.
   public static func preparePipeline(generatorFilePaths: [String]) {
     let hint = PipelineHint.shared
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      for p in generatorFilePaths { print("[RESIDENCY-PATH] in=\(p) bytes=\(checkpointBytes(p))") }
+    }
     hint.generatorBytes = generatorFilePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     hint.forceGeneratorStreaming = false
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-      print("[RESIDENCY] pipeline generator=\(hint.generatorBytes >> 20)MB")
+      print("[RESIDENCY-MK9F2] pipeline generator=\(hint.generatorBytes >> 20)MB")
     }
   }
 
@@ -81,11 +84,39 @@ public enum ResidencyPolicy {
     return total > reservedFreeBytes ? total - reservedFreeBytes : total / 2
   }
 
+  /// Directories the server actually has the models mounted in. A client names files with
+  /// its *own* paths and the server maps them somewhere else, so a plain stat can come back
+  /// empty; every stage then looks weightless and residency happily pins it. Sizes are the
+  /// only input to the residency rules, so a missed resolve is not cosmetic.
+  private static func resolveCheckpoint(_ path: String) -> String? {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: path) { return path }
+    let env = ProcessInfo.processInfo.environment["DT_MODEL_DIRS"] ?? ""
+    var directories = env.split(separator: ":").map(String.init)
+    directories.append("/grpc-models")
+    directories.append("/models")
+    let name = (path as NSString).lastPathComponent
+    for directory in directories {
+      let candidate = (directory as NSString).appendingPathComponent(name)
+      if fm.fileExists(atPath: candidate) {
+        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+          print("[RESIDENCY-PATH] hit \(candidate)")
+        }
+        return candidate
+      }
+    }
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY-PATH] miss path=\(path) name=\(name) dirs=\(directories)")
+    }
+    return nil
+  }
+
   private static func checkpointBytes(_ path: String) -> UInt64 {
     let fm = FileManager.default
     var total: UInt64 = 0
-    for candidate in [path, path + "-tensordata"] {
-      if let attrs = try? fm.attributesOfItem(atPath: candidate),
+    for suffix in ["", "-tensordata"] {
+      guard let resolved = resolveCheckpoint(path + suffix) else { continue }
+      if let attrs = try? fm.attributesOfItem(atPath: resolved),
         let size = attrs[.size] as? NSNumber
       {
         total += size.uint64Value
@@ -102,6 +133,15 @@ public enum ResidencyPolicy {
     filePaths: [String], workspaceBytes: UInt64 = 0
   ) -> Bool {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
+    // 大模型（占位文件、外部路径、挂载抖动）解析不出可信大小时，绝不能回落到"可常驻"：
+    // 一个 17 GiB 的 DiT 按常驻加载会在 10.2 GB 闸门上直接 abort。未知一律按流式处理，
+    // 代价只是慢一点，判错的代价是整条请求失败。
+    if bytes < UInt64(512) * 1_048_576, workspaceBytes > 0 {
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] weights=\(bytes) bytes unknown -> stream")
+      }
+      return true
+    }
     guard bytes > 0 else { return false }
     let hint = PipelineHint.shared
     if hint.forceGeneratorStreaming, hint.generatorBytes > 0,
@@ -143,6 +183,20 @@ public enum ResidencyPolicy {
       return residentWeightBudgetBytes > window ? residentWeightBudgetBytes - window : 0
     }
     return residentWeightBudgetBytes
+  }
+
+  /// 文本编码结束后的模型保留策略。
+  /// 12 GB 卡上 12.5 GiB 的 qwen 文本塔一旦驻留就再也放不下 17 GiB 的 DiT，
+  /// 而 conditioning 在 textEncoded 那一刻已经冻结，模型没有继续驻留的理由。
+  /// DT_ENCODER_RELEASE=0 可退回旧行为（保留模型以便同一请求内复用）。
+  public static func retainedTextModels<T>(_ models: [T]) -> [T] {
+    if let env = ProcessInfo.processInfo.environment["DT_ENCODER_RELEASE"], env == "0" {
+      return models
+    }
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] release encoder models=\(models.count)")
+    }
+    return []
   }
 
   public static func streamingPreferredForEncoder(filePaths: [String]) -> Bool {

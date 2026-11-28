@@ -129,7 +129,7 @@ extension TextEncoder {
     if shouldAttachWeights {
       weightsCache.attach("\(filePaths[0]):[hidream_o1_text_fixed]", from: textModel.parameters)
     }
-    return (result, [textModel])
+    return (result, ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeKandinsky(
@@ -536,7 +536,7 @@ extension TextEncoder {
       pooled[1..<2, 0..<1280] =
         c1Out[1][(maxLength + tokenEnd)..<(maxLength + tokenEnd + 1), 0..<1280] * textProjection
     }
-    return ([c0, c1, pooled], [textModel])
+    return ([c0, c1, pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeI2v(
@@ -779,7 +779,7 @@ extension TextEncoder {
       pooled[1..<2, 0..<1280] =
         cOut[1][(maxLength + tokenEnd)..<(maxLength + tokenEnd + 1), 0..<1280] * textProjection
     }
-    return ([c, pooled], [textModel])
+    return ([c, pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeSD3(
@@ -1035,7 +1035,7 @@ extension TextEncoder {
         c1Out[1][(maxLength + tokenEnd)..<(maxLength + tokenEnd + 1), 0..<1280] * textProjection
     }
     guard filePaths.count >= 3 && tokens.count >= 3 else {
-      return ([c0, c1, pooled], [textModel])
+      return ([c0, c1, pooled], ResidencyPolicy.retainedTextModels([textModel]))
     }
     // Now load T5 encoder.
     let tokenLength = tokens[2].shape[0] / 2
@@ -1064,7 +1064,7 @@ extension TextEncoder {
       of: FloatType.self
     ).reshaped(.HWC(2, tokenLength, 4096))
     weightsCache.attach(filePaths[2], from: t5.parameters)
-    return ([c0, c1, c2, pooled], [textModel])
+    return ([c0, c1, c2, pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodePixArt(
@@ -1137,7 +1137,7 @@ extension TextEncoder {
     let c = textModel(inputs: tokensTensorGPU, relativePositionBucketsGPU)[0].as(
       of: FloatType.self
     ).reshaped(.HWC(2, tokenLength, 4096))
-    return ([c], [textModel])
+    return ([c], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeAuraFlow(
@@ -1195,7 +1195,7 @@ extension TextEncoder {
       encoderMask[1, i, 0] = i < lengthOfCond + 1 ? 1 : 0
     }
     c = c .* graph.variable(encoderMask.toGPU(0))
-    return ([c], [textModel])
+    return ([c], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeChatGLM3(
@@ -1303,7 +1303,7 @@ extension TextEncoder {
     var pooled = graph.variable(.GPU(0), .WC(2, 4096), of: FloatType.self)
     pooled[0..<1, 0..<4096] = c[1][(tokenLength - 1)..<tokenLength, 0..<4096]
     pooled[1..<2, 0..<4096] = c[1][(tokenLength * 2 - 1)..<(tokenLength * 2), 0..<4096]
-    return ([c[0].reshaped(.HWC(2, tokenLength, 4096)), pooled], [textModel])
+    return ([c[0].reshaped(.HWC(2, tokenLength, 4096)), pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeFlux1(
@@ -1516,7 +1516,7 @@ extension TextEncoder {
       of: FloatType.self
     ).reshaped(.HWC(batchSize, tokenLength, 4096))
     weightsCache.attach(filePaths[0], from: t5.parameters)
-    return ([c2, pooled], [textModel])
+    return ([c2, pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeHunyuan(
@@ -1769,7 +1769,7 @@ extension TextEncoder {
         0..<batchSize, 95..<additionalTokenLength, 0..<4096
       ].copied()
     weightsCache.attach(filePaths[0], from: llama3.parameters)
-    return ([c2, pooled], [textModel])
+    return ([c2, pooled], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeWan(
@@ -1822,7 +1822,7 @@ extension TextEncoder {
     }
     c = c .* graph.variable(encoderMask.toGPU(0))
     guard var input = images.first, filePaths.count >= 2 else {
-      return ([c], [textModel])
+      return ([c], ResidencyPolicy.retainedTextModels([textModel]))
     }
     // Use OpenCLIP model to get clip embedding of the input image.
     let vit: Model
@@ -1867,7 +1867,7 @@ extension TextEncoder {
       }
     }
     let imageEmbeds = vit(inputs: input)[0].as(of: FloatType.self).reshaped(.HWC(1, 257, 1280))
-    return ([c, imageEmbeds], [textModel])
+    return ([c, imageEmbeds], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
 
@@ -2129,7 +2129,7 @@ extension TextEncoder {
         imageMask[0, row, 0] = 1
       }
     }
-    return ([context, graph.variable(imageMask.toGPU(0))], [textModel])
+    return ([context, graph.variable(imageMask.toGPU(0))], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
 
@@ -2531,7 +2531,7 @@ extension TextEncoder {
           of: FloatType.self
         ).reshaped(.HWC(2, tokenLength, 3584))[0..<2, 64..<tokenLength, 0..<3584].contiguous()
       weightsCache.attach(filePaths[0], from: textModel.parameters)
-      return ([c], [textModel])
+      return ([c], ResidencyPolicy.retainedTextModels([textModel]))
     } else {
       let c = textModel(
         inputs: tokensTensorGPU, [rotaryTensorGPU, causalAttentionMaskGPU] + injectedEmbeddings)[0]
@@ -2539,7 +2539,7 @@ extension TextEncoder {
           of: FloatType.self
         ).reshaped(.HWC(2, tokenLength, 3584))[0..<2, 34..<tokenLength, 0..<3584].contiguous()
       weightsCache.attach(filePaths[0], from: textModel.parameters)
-      return ([c], [textModel])
+      return ([c], ResidencyPolicy.retainedTextModels([textModel]))
     }
   }
 
@@ -2598,7 +2598,7 @@ extension TextEncoder {
         of: FloatType.self
       ).reshaped(.HWC(2, tokenLength, 2560))
     weightsCache.attach(filePaths[0], from: textModel.parameters)
-    return ([c], [textModel])
+    return ([c], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeHiDreamI1(
@@ -3098,7 +3098,7 @@ extension TextEncoder {
     // Make sure it is padded to 512 at least.
     tokenLengthCond = max(maxTokenLength, tokenLengthCond)
     tokenLengthUncond = max(maxTokenLength, tokenLengthUncond)
-    return ([newC], [textModel])
+    return ([newC], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeErnieImage(
@@ -3154,7 +3154,7 @@ extension TextEncoder {
       of: FloatType.self
     ).reshaped(.HWC(2, tokenLength, 3_072))
     weightsCache.attach(filePaths[0], from: textModel.parameters)
-    return ([c], [textModel])
+    return ([c], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeFlux2Qwen3(
@@ -3254,7 +3254,7 @@ extension TextEncoder {
       c[1][1..<2, 0..<tokenLength, 0..<channels]
     newC[1..<2, 0..<tokenLength, (channels * 2)..<(channels * 3)] =
       c[2][1..<2, 0..<tokenLength, 0..<channels]
-    return ([newC], [textModel])
+    return ([newC], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeIdeogram4(
@@ -3322,7 +3322,7 @@ extension TextEncoder {
     let conditioning = layerMajorHiddenStates.reshaped(
       .NHWC(batchSize, tokenLength, c.count, 4_096)
     ).transposed(2, 3).reshaped(.HWC(batchSize, tokenLength, 4_096 * c.count))
-    return ([conditioning], [textModel])
+    return ([conditioning], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeKrea2(
@@ -3490,7 +3490,7 @@ extension TextEncoder {
       }
     }
     let fusedConditioning = textAdapter(inputs: packedConditioning)[0].as(of: FloatType.self)
-    return ([fusedConditioning], [textModel])
+    return ([fusedConditioning], ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeAnima(
@@ -3927,7 +3927,7 @@ extension TextEncoder {
       DynamicGraph.Tensor<FloatType>(from: $0).reshaped(
         .HWC(2, tokenLength, version == .ltx2_3 ? 6144 : 3840))
     }
-    return (c, [textModel])
+    return (c, ResidencyPolicy.retainedTextModels([textModel]))
   }
 
   private func encodeSeedVR2(
