@@ -83,10 +83,12 @@ public final class TextConditioningCache {
     order.removeAll { $0 == key }
     order.append(key)
     lock.unlock()
-    let tensors = hit.tensors.map { graph.variable($0) }
+    // 主机张量直接 variable() 注回图里，GPU 端会读到 CPU 指针 -> 灰糊图。
+    // 必须先显式搬到 device，再由 graph 接管。
+    let tensors = hit.tensors.map { graph.variable($0.toGPU(0)) }
     if tracing {
       print(
-        "[TEXT-CACHE] hit age=\(String(format: "%.1f", age))s bytes=\(hit.bytes >> 20)MB tensors=\(tensors.count) slots=\(order.count)"
+        "[TEXT-CACHE] hit age=\(String(format: "%.1f", age))s bytes=\(hit.bytes >> 10)KB tensors=\(tensors.count) slots=\(order.count)"
       )
     }
     return (tensors, hit.tokenLengthUncond, hit.tokenLengthCond)
@@ -120,8 +122,9 @@ public final class TextConditioningCache {
     }
     // 惰性图张量在这里可能已经被底层缓冲回收（shape 为空或只剩几个元素），
     // 这种快照存了就是毒药（命中后出灰糊图），必须拒存。
-    let materialized = shapes.allSatisfy { $0.count >= 2 && $0.reduce(1, *) >= 1 << 16 }
-    guard bytes >= 1 << 20, materialized else {
+    // lengths/mask 这类伴生张量本来就很小，只要有一个主体张量是真材料化的就算数。
+    let materialized = shapes.contains { $0.count >= 2 && $0.reduce(1, *) >= 1 << 16 }
+    guard bytes >= 1 << 16, materialized else {
       if !warnedEmpty {
         warnedEmpty = true
         print(
@@ -151,7 +154,7 @@ public final class TextConditioningCache {
     lock.unlock()
     if tracing {
       print(
-        "[TEXT-CACHE] store bytes=\(bytes >> 20)MB tensors=\(hosts.count) ttl=\(Int(ttl))s slots=\(count)"
+        "[TEXT-CACHE] store bytes=\(bytes >> 10)KB tensors=\(hosts.count) ttl=\(Int(ttl))s slots=\(count)"
       )
     }
   }
