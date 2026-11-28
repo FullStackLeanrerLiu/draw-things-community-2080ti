@@ -3,15 +3,11 @@ import NNC
 
 /// 进程级的文本编码结果缓存。
 ///
-/// 同模型 / 同 LoRA / 同提示词在 `DT_TEXT_CACHE_TTL`（默认 180 s）内重复请求时，直接复用上一次的
-/// conditioning（host 内存里几 MB 的 fp16 张量），整条文本编码链路被跳过：不再读 8.4 GB 的编码器
-/// ckpt，也不再跑编码器前向。键里带 encoder 文件、LoRA 文件名、modifier、batch、图像数与 padded
-/// 长度，避免跨配置误命中。
+/// 同模型 / 同 LoRA / 同提示词 / 同尺寸在 `DT_TEXT_CACHE_TTL`（默认 180 s）内重复请求时，直接复用上一次的
+/// conditioning（host 内存里几 MB 的 fp16 张量），整条文本编码链路被跳过。
 ///
-/// 环境变量：
-///   DT_TEXT_CACHE=0        关闭
-///   DT_TEXT_CACHE_TTL=180  命中窗口（秒）
-///   DT_TEXT_CACHE_SLOTS=4  LRU 槽位
+/// 关键点：DynamicGraph 的 tensor 在采样跑完之前没有真实数据（`rawValue` 只是占位），
+/// 因此这里用 `arm()` 先挂起，等 `flushPending()`（解码之后、图已执行）再真正拷到 CPU。
 public final class TextConditioningCache {
   public static let shared = TextConditioningCache()
 
@@ -25,6 +21,9 @@ public final class TextConditioningCache {
 
   private var entries: [String: Stored] = [:]
   private var order: [String] = []
+  private var pending:
+    (key: String, tensors: [DynamicGraph.Tensor<FloatType>], uncond: Int, cond: Int)? = nil
+  private var warnedEmpty = false
   private let lock = NSLock()
 
   public var isEnabled: Bool {
@@ -50,14 +49,15 @@ public final class TextConditioningCache {
       || ProcessInfo.processInfo.environment["DT_TEXT_CACHE_LOG"] != nil
   }
 
-  /// 键 = 所有会改变 conditioning 的输入。提示词可能很长，但串行服务下字典查找足够快。
+  /// 键 = 所有会改变 conditioning 的输入。尺寸必须进键：同 prompt 换分辨率条件形状不同。
   public func key(
     version: String, encoder: [String], text: String, negativeText: String, loras: [String],
-    modifier: String, guidanceEmbed: Float, batchSize: Int, images: Int, paddedLength: Int
+    modifier: String, guidanceEmbed: Float, batchSize: Int, images: Int, paddedLength: Int,
+    width: Int, height: Int
   ) -> String {
     "\(version)|enc=\(encoder.joined(separator: ","))|lora=\(loras.joined(separator: ","))"
       + "|mod=\(modifier)|g=\(guidanceEmbed)|b=\(batchSize)|img=\(images)|len=\(paddedLength)"
-      + "|pos=\(text)|neg=\(negativeText)"
+      + "|wh=\(width)x\(height)|pos=\(text)|neg=\(negativeText)"
   }
 
   public func lookup(
@@ -92,15 +92,51 @@ public final class TextConditioningCache {
     return (tensors, hit.tokenLengthUncond, hit.tokenLengthCond)
   }
 
-  public func store(
+  /// 记下本次编码产物，等图执行后再落盘。
+  public func arm(
     _ key: String, tensors: [DynamicGraph.Tensor<FloatType>], tokenLengthUncond: Int,
     tokenLengthCond: Int
   ) {
     guard isEnabled else { return }
-    let hosts = tensors.map { $0.rawValue.toCPU() }
+    lock.lock()
+    pending = (key, tensors, tokenLengthUncond, tokenLengthCond)
+    lock.unlock()
+  }
+
+  /// 在解码之后调用：此时图已执行，张量有真实数据，可以安全拷到 CPU。
+  public func flushPending() {
+    guard isEnabled else { return }
+    lock.lock()
+    guard let p = pending else {
+      lock.unlock()
+      return
+    }
+    pending = nil
+    lock.unlock()
+    let hosts = p.tensors.map { $0.rawValue.toCPU() }
+    let shapes = hosts.map { $0.shape }
     let bytes = hosts.reduce(0) {
       $0 + $1.shape.reduce(1, *) * MemoryLayout<FloatType>.size
     }
+    // 惰性图张量在这里可能已经被底层缓冲回收（shape 为空或只剩几个元素），
+    // 这种快照存了就是毒药（命中后出灰糊图），必须拒存。
+    let materialized = shapes.allSatisfy { $0.count >= 2 && $0.reduce(1, *) >= 1 << 16 }
+    guard bytes >= 1 << 20, materialized else {
+      if !warnedEmpty {
+        warnedEmpty = true
+        print(
+          "[TEXT-CACHE] skip store: not materialized shapes=\(shapes.map { "\($0)" }.joined(separator: ",")) bytes=\(bytes)"
+        )
+      }
+      return
+    }
+    insert(p.key, hosts: hosts, tokenLengthUncond: p.uncond, tokenLengthCond: p.cond, bytes: bytes)
+  }
+
+  private func insert(
+    _ key: String, hosts: [Tensor<FloatType>], tokenLengthUncond: Int, tokenLengthCond: Int,
+    bytes: Int
+  ) {
     lock.lock()
     entries[key] = Stored(
       tensors: hosts, tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
@@ -115,7 +151,7 @@ public final class TextConditioningCache {
     lock.unlock()
     if tracing {
       print(
-        "[TEXT-CACHE] store bytes=\(bytes >> 20)MB tensors=\(tensors.count) ttl=\(Int(ttl))s slots=\(count)"
+        "[TEXT-CACHE] store bytes=\(bytes >> 20)MB tensors=\(hosts.count) ttl=\(Int(ttl))s slots=\(count)"
       )
     }
   }
@@ -124,6 +160,7 @@ public final class TextConditioningCache {
     lock.lock()
     entries.removeAll()
     order.removeAll()
+    pending = nil
     lock.unlock()
   }
 }

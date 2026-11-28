@@ -4317,7 +4317,8 @@ extension LocalImageGenerator {
         version: "\(modelVersion)",
         encoder: textEncoderFiles, text: text, negativeText: negativeText, loras: potentials,
         modifier: "\(modifier)", guidanceEmbed: guidanceEmbed, batchSize: batchSize,
-        images: (image == nil ? 0 : 1) + shuffles.count, paddedLength: paddedTextEncodingLength)
+        images: (image == nil ? 0 : 1) + shuffles.count, paddedLength: paddedTextEncodingLength,
+        width: firstPassStartWidth, height: firstPassStartHeight)
       let textEncodings: [DynamicGraph.Tensor<FloatType>]
       if let cached = TextConditioningCache.shared.lookup(textEncodingCacheKey, graph: graph) {
         tokenLengthUncond = cached.tokenLengthUncond
@@ -4333,7 +4334,7 @@ extension LocalImageGenerator {
             injectedTextEmbeddings: injectedTextEmbeddings, modifier: modifier,
             textModels: modelPreloader.retrieveTextModels(textEncoder: textEncoder)),
           textEncoder: textEncoder)
-        TextConditioningCache.shared.store(
+        TextConditioningCache.shared.arm(
           textEncodingCacheKey, tensors: encoded, tokenLengthUncond: tokenLengthUncond,
           tokenLengthCond: tokenLengthCond)
         textEncodings = encoded
@@ -4749,6 +4750,7 @@ extension LocalImageGenerator {
         if ImageGeneratorUtils.isVideoModel(modelVersion) {
           batchSize = Int(configuration.numFrames)
         }
+        TextConditioningCache.shared.flushPending()
         let audio = firstStageResult.1?.rawValue.toCPU()
         guard batchSize > 1 else {
           return ([result], audio.map { [$0] }, scaleFactor)
@@ -5130,6 +5132,7 @@ extension LocalImageGenerator {
       if signposts.contains(.imageUpscaled) {
         let _ = feedback(.imageUpscaled, signposts, nil)
       }
+      TextConditioningCache.shared.flushPending()
       let audio = secondPassResult.1?.rawValue.toCPU()
       if ImageGeneratorUtils.isVideoModel(modelVersion) {
         batchSize.0 = Int(configuration.numFrames)
