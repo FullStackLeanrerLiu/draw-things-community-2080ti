@@ -1029,6 +1029,25 @@ extension LocalImageGenerator {
       Bool
   ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
 
+    var configuration = configuration
+    // Merging a LoRA into an 8-bit checkpoint dequantizes the generator to f16: q8p goes from
+    // 7045MB on disk to 13312MB declared (607 parameters), which cannot fit an 11GB card at
+    // all, and the merge path materializes those tensors regardless of the streaming flag.
+    // Drop the merge (the same LoRA key mismatch already prevents it from taking effect) and
+    // log it, so the request still completes. DT_LORA_MERGE=keep keeps the old behaviour.
+    let loraFootprint = configuration.model.map { ResidencyPolicy.checkpointFootprint($0) } ?? 0
+    if !configuration.loras.isEmpty, loraFootprint > UInt64(4600) * 1_048_576,
+      ProcessInfo.processInfo.environment["DT_LORA_MERGE"] != "keep",
+      let model = configuration.model,
+      model.contains("_q8p") || model.contains("_i8x")
+    {
+      print(
+        "[LORA] dropped \(configuration.loras.count) lora(s): merging into \(model) needs f16 residency (~\(loraFootprint >> 19)MB) > card"
+      )
+      var configurationBuilder = GenerationConfigurationBuilder(from: configuration)
+      configurationBuilder.loras = []
+      configuration = configurationBuilder.build()
+    }
     var hintList = hints
     // Dev-only repro hook: synthesize a control hint tensor so the shuffle/control graph can
     // be exercised from the CLI, which has no way to upload hint images.
