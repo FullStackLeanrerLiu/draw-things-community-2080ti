@@ -1,0 +1,30 @@
+WARNING: The following configs were expanded more than once: [cuda]. For repeatable flags, repeats are counted twice and may lead to unexpected behavior.
+INFO: Invocation ID: c2367e15-abb1-4d15-8fe9-929f580b91f1
+Computing main repo mapping: 
+WARNING: The following configs were expanded more than once: [cuda]. For repeatable flags, repeats are counted twice and may lead to unexpected behavior.
+Loading: 
+Loading: 0 packages loaded
+WARNING: Build options --copt, --host_copt, --host_linkopt, and 1 more have changed, discarding analysis cache (this can be expensive, see https://bazel.build/advanced/performance/iteration-speed).
+Analyzing: target //Apps:gRPCServerCLI (1 packages loaded, 0 targets configured)
+Analyzing: target //Apps:gRPCServerCLI (1 packages loaded, 0 targets configured)
+
+INFO: Analyzed target //Apps:gRPCServerCLI (159 packages loaded, 6375 targets configured).
+[1 / 1] no actions running
+ERROR: /persist/bazel/f8087e59fd95af1ae29e8fcb7ff1a3dc/external/fpzip/BUILD.bazel:3:11: Compiling src/rcqsmodel.cpp failed: (Exit 1): crosstool_wrapper_driver_is_not_gcc failed: error executing CppCompile command (from target @@fpzip//:fpzip) external/local_config_cuda/crosstool/clang/bin/crosstool_wrapper_driver_is_not_gcc -MD -MF bazel-out/k8-fastbuild/bin/external/fpzip/_objs/fpzip/rcqsmodel.pic.d ... (remaining 39 arguments skipped)
+
+Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging
+In file included from external/fpzip/src/rcqsmodel.cpp:1:
+In file included from /usr/bin/../lib/gcc/x86_64-linux-gnu/11/../../../../include/c++/11/stdexcept:39:
+In file included from /usr/bin/../lib/gcc/x86_64-linux-gnu/11/../../../../include/c++/11/string:55:
+In file included from /usr/bin/../lib/gcc/x86_64-linux-gnu/11/../../../../include/c++/11/bits/basic_string.h:6608:
+In file included from /usr/bin/../lib/gcc/x86_64-linux-gnu/11/../../../../include/c++/11/ext/string_conversions.h:41:
+/usr/bin/../lib/gcc/x86_64-linux-gnu/11/../../../../include/c++/11/cstdlib:75:15: fatal error: 'stdlib.h' file not found
+   75 | #include_next <stdlib.h>
+      |               ^~~~~~~~~~
+1 error generated.
+Target //Apps:gRPCServerCLI failed to build
+Use --verbose_failures to see the command lines of failed build steps.
+INFO: Elapsed time: 1.832s, Critical Path: 0.49s
+INFO: 22 processes: 11 internal, 11 processwrapper-sandbox.
+ERROR: Build did NOT complete successfully
+EXIT=1

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Runs INSIDE the dt-grpc-build-22.04 container (as root).
+# Builds //Apps:gRPCServerCLI from /src (the draw-things repo) then exports the
+# binary to /host-out and chowns it to uid 1000 so the host user can use it.
+set -uo pipefail
+cd /src
+git config --global --add safe.directory '*'
+
+export PATH="/opt/swift/usr/bin:/usr/local/bin:/bin:/usr/bin:/sbin:/usr/sbin:${PATH}"
+export BAZELISK_HOME=/home/tom/.cache/bazelisk
+# The dt-grpc-build image bakes in a broken PYTHONWARNINGS (colon-joined filters)
+# that Python rejects and that fails rules_cuda's cuda_configure re-run. Override it.
+export PYTHONWARNINGS=ignore
+export OUTPUT_BASE="${OUTPUT_BASE:-/persist/bazel}"
+
+# Proxy: the WSL host has NO direct internet (github/ubuntu direct = HTTP 000).
+# All outbound deps must go through the Windows clash at 127.0.0.1:7897, which the
+# WSL localhost-forwarding exposes on the host loopback. Without these, apt-get
+# and bazel http_archive/git downloads fail. If this proxy is down (ss: no 7897),
+# restore it on the Windows host side before rebuilding.
+export http_proxy=http://127.0.0.1:7897
+export https_proxy=http://127.0.0.1:7897
+export HTTP_PROXY=http://127.0.0.1:7897
+export HTTPS_PROXY=http://127.0.0.1:7897
+export all_proxy=http://127.0.0.1:7897
+export ALL_PROXY=http://127.0.0.1:7897
+export no_proxy=localhost,127.0.0.1,::1,10.255.255.254
+# apt through proxy
+mkdir -p /etc/apt/apt.conf.d
+printf 'Acquire::http::Proxy "http://127.0.0.1:7897";\nAcquire::https::Proxy "http://127.0.0.1:7897";\n' > /etc/apt/apt.conf.d/10proxy
+
+
+# ccv_setting(have_cblas=True) makes ccv compile/link against CBLAS (cblas.h,
+# -lcblas -latlas), matching the previously-shipped binary. The base image lacks
+# the BLAS dev headers, so provide them here (root has apt).
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq >/dev/null 2>&1 || { echo "ATLAS_APT_UPDATE_FAILED"; exit 1; }
+apt-get install -y -qq libatlas-base-dev libpng-dev libjpeg-dev >/dev/null 2>&1 || { echo "DEPS_INSTALL_FAILED"; exit 1; }
+mkdir -p "${OUTPUT_BASE}"
+
+CLANG_BIN=/usr/local/swift/usr/bin/clang
+[ -x "$CLANG_BIN" ] || CLANG_BIN=$(command -v clang)
+
+echo "=== toolchain ==="
+echo "clang=$CLANG_BIN ($($CLANG_BIN --version 2>&1 | head -1))"
+echo "nvcc=$(nvcc --version 2>&1 | tail -1)"
+echo "swiftc=$(swiftc --version 2>&1 | head -1)"
+echo "out_base=$OUTPUT_BASE"
+
+# Update the local gitmirror ref for ccv (object already present) so the
+# git_repository checkouts are unambiguous.
+git -C /home/tom/gitmirror/ccv.git update-ref refs/heads/sm75-support 65dbaee90a47bade65230cef5ab3be5c40b1189e 2>/dev/null || true
+
+echo "=== bazel build ==="
+bazel --batch --output_user_root="${OUTPUT_BASE}" \
+  build //Apps:gRPCServerCLI \
+  --keep_going --spawn_strategy=local --compilation_mode=opt \
+  --action_env=HOST_C_COMPILER="$CLANG_BIN" \
+  --action_env=HOST_CXX_COMPILER="$CLANG_BIN++" \
+  --action_env=GCC_HOST_COMPILER_PATH="$CLANG_BIN" \
+  --linkopt=-fuse-ld=bfd \
+  --host_linkopt=-fuse-ld=bfd
+RC=$?
+echo "bazel exit=$RC"
+if [ $RC -ne 0 ]; then
+  echo "BUILD_FAILED"
+  exit $RC
+fi
+
+echo "=== locate binary ==="
+BIN=$(find "${OUTPUT_BASE}" -path "*bin/Apps/gRPCServerCLI" -type f 2>/dev/null | head -1)
+echo "binary=$BIN"
+if [ -z "$BIN" ]; then
+  echo "BINARY_NOT_FOUND"
+  exit 1
+fi
+
+mkdir -p /host-out
+cp "$BIN" /host-out/gRPCServerCLI
+chown 1000:1000 /host-out/gRPCServerCLI || true
+chmod 0755 /host-out/gRPCServerCLI
+ls -l /host-out/gRPCServerCLI
+echo "EXPORT_OK"

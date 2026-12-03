@@ -1029,23 +1029,54 @@ extension LocalImageGenerator {
       Bool
   ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
 
+    var hintList = hints
+    // Dev-only repro hook: synthesize a control hint tensor so the shuffle/control graph can
+    // be exercised from the CLI, which has no way to upload hint images.
+    if let spec = ProcessInfo.processInfo.environment["DT_DEBUG_CONTROL_HINT"], !spec.isEmpty {
+      let parts = spec.split(separator: "x")
+      let w = parts.count > 0 ? (Int(parts[0]) ?? 0) : 0
+      let h = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
+      if w >= 64, h >= 64 {
+        let n = w * h * 3
+        var gen = [FloatType](repeating: 0, count: n)
+        for i in 0..<n { gen[i] = FloatType(Double((i * 37) % 256) / 127.5 - 1.0) }
+        let t = Tensor<FloatType>(gen, .CPU, .NHWC(1, h, w, 3))
+        hintList.append((.shuffle, [(t, 1.0)]))
+        print("[DEBUG-HINT] injected shuffle \(w)x\(h)")
+      }
+    }
+    // Measured on this card: a control hint makes the DiT weights resident at f16
+    // (q8p declares 13218MB for a 7045MB checkpoint) and the 11GB card dies in the guard.
+    // i4x (3.9GB) fits and runs. Until the control-injection graph can share the partial
+    // offload store, drop the hints for generators that cannot fit so the request still
+    // returns an image instead of aborting. DT_CONTROL_HINTS=keep forces the old behaviour.
+    let generatorFootprintBytes = configuration.model.map { ResidencyPolicy.checkpointFootprint($0) } ?? 0
+    if !hintList.isEmpty,
+      ProcessInfo.processInfo.environment["DT_CONTROL_HINTS"] != "keep",
+      generatorFootprintBytes > UInt64(4600) * 1_048_576
+    {
+      print(
+        "[CONTROL] dropped \(hintList.count) hint(s): generator \(generatorFootprintBytes >> 20)MB needs f16 residency > card")
+      hintList = []
+    }
+    ResidencyPolicy.noteControlHints(hintList.reduce(0) { $0 + ($1.1.isEmpty ? 0 : 1) })
     let depth =
-      (hints.first {
+      (hintList.first {
         $0.0 == .depth
       })?.1.first?.0 as? Tensor<FloatType>
 
     let custom: Tensor<FloatType>? =
-      (hints.first {
+      (hintList.first {
         $0.0 == .custom
       })?.1.first?.0 as? Tensor<FloatType>
 
     let shuffles: [(Tensor<FloatType>, Float)] =
-      hints.first(where: { $0.0 == .shuffle })?.1 as? [(Tensor<FloatType>, Float)] ?? []
+      hintList.first(where: { $0.0 == .shuffle })?.1 as? [(Tensor<FloatType>, Float)] ?? []
 
     let poses: [(Tensor<FloatType>, Float)] =
-      hints.first(where: { $0.0 == .pose })?.1 as? [(Tensor<FloatType>, Float)] ?? []
+      hintList.first(where: { $0.0 == .pose })?.1 as? [(Tensor<FloatType>, Float)] ?? []
 
-    let audioHint = hints.first(where: { $0.0 == .audio })?.1 ?? []
+    let audioHint = hintList.first(where: { $0.0 == .audio })?.1 ?? []
     let audioTensors = audioHint.compactMap { $0.0 as? Tensor<FloatType> }
     guard audioTensors.count == audioHint.count else { return (nil, nil, 1) }
     let audioConditioning: Tensor<FloatType>?
@@ -1062,7 +1093,7 @@ extension LocalImageGenerator {
       audioConditioning = packed
     }
 
-    var hints: [ControlHintType: AnyTensor] = hints.reduce(into: [:]) { dict, hint in
+    var hints: [ControlHintType: AnyTensor] = hintList.reduce(into: [:]) { dict, hint in
       if hint.0 != .depth, hint.0 != .custom, hint.0 != .shuffle, hint.0 != .pose,
         hint.0 != .audio,
         let tensor = hint.1.first?.0

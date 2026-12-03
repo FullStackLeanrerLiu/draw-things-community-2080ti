@@ -55,6 +55,13 @@ public enum ResidencyPolicy {
     var generatorBytes: UInt64 = 0
     var generatorFilePaths: [String] = []
     var forceGeneratorStreaming = false
+    // Control hints (shuffle / pose / custom / depth ...) make ccv build the encoder graph
+    // *and* keep the generator weights live in the same request: the declared parameter set
+    // grows from 290 to 607 tensors (13312MB for a 7045MB q8p checkpoint) and the card ends
+    // up exactly full, where the next 4MB cuBLAS workspace aborts the process. File-size
+    // based residency cannot see that inflation, so an active control hint always streams
+    // the generator instead of pinning it.
+    var controlHintCount: Int = 0
   }
 
   /// Call once per request, before the text encoder is created.
@@ -72,6 +79,15 @@ public enum ResidencyPolicy {
   }
 
   public static var plannedGeneratorBytes: UInt64 { PipelineHint.shared.generatorBytes }
+
+  /// Record whether this request carries control hints. Called once per request from the
+  /// generator entry point, before any stage decides its residency.
+  public static func noteControlHints(_ count: Int) {
+    PipelineHint.shared.controlHintCount = count
+    if count > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] control hints=\(count) -> generator will stream")
+    }
+  }
 
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
   /// 25% of the card stays free for activations, workspace growth and allocator slack.
@@ -113,6 +129,9 @@ public enum ResidencyPolicy {
     return nil
   }
 
+  /// Footprint of one checkpoint (file + tensordata), resolved against the mounted dirs.
+  public static func checkpointFootprint(_ path: String) -> UInt64 { checkpointBytes(path) }
+
   private static func checkpointBytes(_ path: String) -> UInt64 {
     let fm = FileManager.default
     var total: UInt64 = 0
@@ -146,6 +165,9 @@ public enum ResidencyPolicy {
     }
     guard bytes > 0 else { return false }
     let hint = PipelineHint.shared
+    if hint.controlHintCount > 0, hint.generatorBytes > 0, bytes >= hint.generatorBytes / 2 {
+      return true
+    }
     if hint.forceGeneratorStreaming, hint.generatorBytes > 0,
       bytes >= hint.generatorBytes / 2
     {
