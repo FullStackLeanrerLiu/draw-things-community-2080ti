@@ -1060,6 +1060,9 @@ extension LocalImageGenerator {
       hintList = []
     }
     ResidencyPolicy.noteControlHints(hintList.reduce(0) { $0 + ($1.1.isEmpty ? 0 : 1) })
+    if !configuration.loras.isEmpty, generatorFootprintBytes > UInt64(4600) * 1_048_576 {
+      ResidencyPolicy.noteForceGeneratorStreaming("lora+\(generatorFootprintBytes >> 20)MB generator")
+    }
     let depth =
       (hintList.first {
         $0.0 == .depth

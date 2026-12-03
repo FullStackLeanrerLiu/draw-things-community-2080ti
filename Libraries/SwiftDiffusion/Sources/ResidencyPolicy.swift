@@ -82,6 +82,17 @@ public enum ResidencyPolicy {
 
   /// Record whether this request carries control hints. Called once per request from the
   /// generator entry point, before any stage decides its residency.
+  /// Anything that inflates the generator beyond its on-disk footprint (control injection,
+  /// LoRA merged into a quantized checkpoint) must not be judged by file size alone: merging
+  /// a LoRA into q8p dequantizes it to f16 (13312MB declared for a 7045MB file) and the card
+  /// ends up exactly full. Route those requests through the same forced-streaming path.
+  public static func noteForceGeneratorStreaming(_ reason: String) {
+    PipelineHint.shared.controlHintCount += 1
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] force generator stream (\(reason))")
+    }
+  }
+
   public static func noteControlHints(_ count: Int) {
     PipelineHint.shared.controlHintCount = count
     if count > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
