@@ -6,7 +6,7 @@
 |---|---|
 | 镜像 | `drawthings-sm75-20261205:stable` = `:latest`，image id `613ef90d9a26`，13.8GB |
 | 容器 | `drawthings-sm75-stable-20261205`（冻结，勿改；实验请起新的日期容器） |
-| 启动脚本 | `/home/tom/run-stable-20261205.sh` |
+| 启动脚本 | `/home/tom/run-stable-20261205.sh`（同 `Scripts/sm75-run-stable-20261205.sh`） |
 | 二进制 | `/usr/local/bin/gRPCServerCLI`，md5 `fe2f34782c094618e873289a907b9b54`，268605256 B |
 | ccv | 分支 `sm75-20261205`，commit `8a3c23133ec5c0d11c11f68ca233d58299b1ad7d`（父提交 `b186cd326`） |
 | 端口 | host 网络，7859 |
@@ -32,11 +32,23 @@
 `patches/ccv-sm75-precomp-conv-20261205.patch` 是 `b186cd326..8a3c23133` 的快照，
 便于在拿不到本机 gitmirror 的环境里回放 ccv 侧改动。
 
+## 稳定性：DT_TEXT_CACHE=0 是必须的
+
+第一次冻结时沿用了实验环境的 `DT_TEXT_CACHE=1`，跑完两轮生成后容器在空闲态
+`Exited (139)`：日志是
+`[VRAM-STOP] site=workspace net=4MB reclaim=0MB used=11263MB->11267MB free=0MB cap=10200MB`
+后 abort。原因是文本塔（qwen2.5-vl 7b q8p，约 8.7GB）留在显存里，加上 i4x 权重和
+激活把 11264MB 吃干，free 归零后下一个 4MB workspace 请求直接触发硬闸门。
+
+稳定配置改成 `DT_TEXT_CACHE=0`（文本塔算完即释放，每请求重新加载）：
+连续三轮 1024x1024 + LoRA + 参考图 = 36.4s（冷）/ 29.5s / 29.0s，容器存活，
+无 VRAM-STOP，出图逐像素一致。代价约 3s/请求，换来的是不再自杀。
+
 ## 实测（冻结镜像，热态）
 
 | 场景 | 采样 | 解码 | 总计 |
 |---|---|---|---|
-| qwen image 2.1 turbo i4x，8 步，1024x1024，LoRA + 参考图 | 20.88s | 8.97s | 26.4s（冷启 53.9s） |
+| qwen image 2.1 turbo i4x，8 步，1024x1024，LoRA + 参考图 | 20.88s | 8.97s | 29.0s（DT_TEXT_CACHE=0，冷启 36.4s） |
 | 同上 512x768 | 15.95s | 6.72s | 28.0s |
 | qwen image edit 2509 q6p + lightning 8 步，1024x1024 | 37.8s | 2.3s | 67.8s（DiT 装载 29.8s） |
 
