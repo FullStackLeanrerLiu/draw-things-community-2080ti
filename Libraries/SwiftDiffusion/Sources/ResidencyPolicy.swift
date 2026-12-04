@@ -62,6 +62,11 @@ public enum ResidencyPolicy {
     // based residency cannot see that inflation, so an active control hint always streams
     // the generator instead of pinning it.
     var controlHintCount: Int = 0
+    // An image-conditioned request (reference image or inpaint mask) runs the VAE encoders
+    // and keeps the 8371MB text tower live into the generator stage, so the encoder must
+    // stream instead of pinning: measured 9880MB used right before the DiT read, and the
+    // DiT read then pushed the card to 11263MB where the guard aborts.
+    var imageConditioned = false
   }
 
   /// Call once per request, before the text encoder is created.
@@ -72,7 +77,6 @@ public enum ResidencyPolicy {
       for p in generatorFilePaths { print("[RESIDENCY-PATH] in=\(p) bytes=\(checkpointBytes(p))") }
     }
     hint.generatorBytes = generatorFilePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
-    hint.forceGeneratorStreaming = false
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY-MK9F2] pipeline generator=\(hint.generatorBytes >> 20)MB")
     }
@@ -90,6 +94,23 @@ public enum ResidencyPolicy {
     PipelineHint.shared.controlHintCount += 1
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] force generator stream (\(reason))")
+    }
+  }
+
+  /// Call once at the very start of a request, before anything decides residency:
+  /// preparePipeline used to clear these, which silently wiped the force-stream flag set
+  /// by the request entry and left the DiT fully resident (11263MB used, guard abort).
+  public static func beginRequest() {
+    let hint = PipelineHint.shared
+    hint.forceGeneratorStreaming = false
+    hint.imageConditioned = false
+    hint.controlHintCount = 0
+  }
+
+  public static func noteImageConditioning(_ on: Bool) {
+    PipelineHint.shared.imageConditioned = on
+    if on, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[RESIDENCY] image conditioned request -> encoder will stream")
     }
   }
 
@@ -294,7 +315,7 @@ public enum ResidencyPolicy {
     let bytes = filePaths.reduce(UInt64(0)) { $0 + checkpointBytes($1) }
     guard bytes > 0 else { return false }
     let budget = encoderResidentBudgetBytes
-    let stream = bytes > budget
+    let stream = bytes > budget || PipelineHint.shared.imageConditioned
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(budget >> 20)MB stream=\(stream) paths=\(filePaths.map { ($0 as NSString).lastPathComponent })")
     }

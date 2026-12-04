@@ -535,7 +535,10 @@ extension FirstStage {
       // 1024..4096, far below the 256*176 threshold other versions use, so the flash
       // path was never selected and the mid-block ran the explicit O(n^2) softmax.
       // DT_QWEN_VAE_FLASH forces it so the attention cost stops scaling quadratically.
-      let forceVAEFlash = ProcessInfo.processInfo.environment["DT_QWEN_VAE_FLASH"] != nil
+      // Flash attention is now the default for the qwen VAEs: measured 14.66s -> 11.95s
+      // decode at 1024x768. DT_QWEN_VAE_FLASH_NO restores the old O(n^2) softmax.
+      let forceVAEFlash =
+        ProcessInfo.processInfo.environment["DT_QWEN_VAE_FLASH_NO"] == nil
       let decoderUsesFlashAttention =
         usesFlashAttention && (forceVAEFlash || width * height >= 256 * 176)
       decoder =
@@ -549,7 +552,7 @@ extension FirstStage {
         // Every other decoder in this file runs with .limit(4). The qwen branch was pinned to
         // 1, which serialises the conv stack of a 1152-channel VAE on a single stream.
         let vaeConcurrency =
-          Int(ProcessInfo.processInfo.environment["DT_QWEN_VAE_CONCURRENCY"] ?? "") ?? 1
+          Int(ProcessInfo.processInfo.environment["DT_QWEN_VAE_CONCURRENCY"] ?? "") ?? 4
         decoder.maxConcurrency = .limit(vaeConcurrency)
         if highPrecision {
           decoder.compile(

@@ -1048,6 +1048,8 @@ extension LocalImageGenerator {
       configurationBuilder.loras = []
       configuration = configurationBuilder.build()
     }
+    ResidencyPolicy.beginRequest()
+    ResidencyPolicy.noteImageConditioning(image != nil || mask != nil)
     var hintList = hints
     // Dev-only repro hook: synthesize a control hint tensor so the shuffle/control graph can
     // be exercised from the CLI, which has no way to upload hint images.
@@ -1079,8 +1081,12 @@ extension LocalImageGenerator {
       hintList = []
     }
     ResidencyPolicy.noteControlHints(hintList.reduce(0) { $0 + ($1.1.isEmpty ? 0 : 1) })
-    if !configuration.loras.isEmpty, generatorFootprintBytes > UInt64(4600) * 1_048_576 {
-      ResidencyPolicy.noteForceGeneratorStreaming("lora+\(generatorFootprintBytes >> 20)MB generator")
+    // Any extra conditioning (LoRA, control hints, the inpaint mask) makes the DiT graph
+    // declare its f16 footprint (q8p: 13218MB for 293 parameters) and read every weight
+    // resident, which the 11GB card cannot hold. Forcing the partial-offload store keeps
+    // the weights on host memory so masked/edited requests do not trip the VRAM guard.
+    if generatorFootprintBytes > UInt64(4600) * 1_048_576 {
+      ResidencyPolicy.noteForceGeneratorStreaming("\(generatorFootprintBytes >> 20)MB generator")
     }
     let depth =
       (hintList.first {
@@ -3940,6 +3946,9 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
+        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
+        }
         let loraVersion = LoRAZoo.versionForModel(file)
         // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
         // fall back to .v1, which then fails the compatibility check and the adapter is dropped
@@ -3948,7 +3957,12 @@ extension LocalImageGenerator {
           LoRAZoo.specificationForModel(file) == nil
             || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else { return nil }
+        else {
+          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
+          }
+          return nil
+        }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -3957,7 +3971,8 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
+          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -5365,6 +5380,9 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
+        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
+        }
         let loraVersion = LoRAZoo.versionForModel(file)
         // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
         // fall back to .v1, which then fails the compatibility check and the adapter is dropped
@@ -5373,7 +5391,12 @@ extension LocalImageGenerator {
           LoRAZoo.specificationForModel(file) == nil
             || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else { return nil }
+        else {
+          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
+          }
+          return nil
+        }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -5382,7 +5405,8 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
+          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -6886,6 +6910,9 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
+        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
+        }
         let loraVersion = LoRAZoo.versionForModel(file)
         // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
         // fall back to .v1, which then fails the compatibility check and the adapter is dropped
@@ -6894,7 +6921,12 @@ extension LocalImageGenerator {
           LoRAZoo.specificationForModel(file) == nil
             || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else { return nil }
+        else {
+          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
+          }
+          return nil
+        }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -6903,7 +6935,8 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
+          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -7806,6 +7839,9 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
+        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
+        }
         let loraVersion = LoRAZoo.versionForModel(file)
         // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
         // fall back to .v1, which then fails the compatibility check and the adapter is dropped
@@ -7814,7 +7850,12 @@ extension LocalImageGenerator {
           LoRAZoo.specificationForModel(file) == nil
             || modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else { return nil }
+        else {
+          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
+          }
+          return nil
+        }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -7823,7 +7864,8 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
+          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }

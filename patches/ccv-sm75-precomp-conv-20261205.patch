@@ -1,0 +1,773 @@
+diff --git a/lib/nnc/ccv_cnnp_model_io.c b/lib/nnc/ccv_cnnp_model_io.c
+index 5932568c0..3d1ca709b 100644
+--- a/lib/nnc/ccv_cnnp_model_io.c
++++ b/lib/nnc/ccv_cnnp_model_io.c
+@@ -1,3 +1,4 @@
++#include <execinfo.h>
+ #include "ccv_nnc.h"
+ #include "ccv_nnc_easy.h"
+ #include "ccv_nnc_internal.h"
+@@ -6,6 +7,7 @@
+ #include "3rdparty/sqlite3/sqlite3.h"
+ #ifdef HAVE_CUDA
+ #include "gpu/ccv_nnc_compat.h"
++#include <cuda_runtime.h>
+ #endif
+ 
+ #ifdef NDEBUG
+@@ -69,8 +71,151 @@ int ccv_cnnp_model_write(const ccv_cnnp_model_t* const model, void* const handle
+ // the host.  Zero hits therefore aborts by default (CCV_READ_STRICT=0 to opt out).
+ static int s_ccv_nnc_read_ok = 0, s_ccv_nnc_read_miss = 0;
+ 
++// Unified-memory parameters: the weights stay paged in host RAM and the driver pulls
++// only the pages a command touches into VRAM, so a checkpoint larger than the card can
++// still be resident. This is the "host weight buffer + VRAM window" path.
++static ccv_nnc_tensor_t* _ccv_cnnp_managed_tensor(const ccv_nnc_tensor_param_t info)
++{
++	if (CCV_TENSOR_GET_MEMORY(info.type) != CCV_TENSOR_GPU_MEMORY)
++		return 0;
++	const size_t size = ccv_nnc_tensor_data_size(info);
++	if (size < ((size_t)1 << 20))
++		return 0;
++	void* const ptr = cumallocmanaged(CCV_TENSOR_GET_DEVICE_ID(info.type), size);
++	if (!ptr)
++		return 0;
++	ccv_nnc_tensor_t* const tensor = (ccv_nnc_tensor_t*)ccmalloc(sizeof(ccv_nnc_tensor_t));
++	tensor->dataof = 0;
++	tensor->alias_ref = 0;
++	tensor->sig = 0;
++	tensor->refcount = 1;
++	tensor->info = info;
++	tensor->type = CCV_MATRIX_DENSE | CCV_GET_DATA_TYPE(info.datatype) | CCV_MAPPED_MEM;
++	tensor->data.u8 = (uint8_t*)ptr;
++	const char* const um_mode = getenv("CCV_PARAM_UM");
++	if (um_mode && (atoi(um_mode) == 2 || strcmp(um_mode, "host") == 0))
++		cumemadvisecpuowned(CCV_TENSOR_GET_DEVICE_ID(info.type), ptr, size);
++	return tensor;
++}
++
++// INT8 weight residency: instead of materialising the checkpoint's palette as
++// FP16 (13.2 GB for q8p, more than the 11 GB card), decode it once on the host
++// and re-quantise it into row-wise INT8 (1 byte/element + one scale per row,
++// ~7 GB), so the whole DiT fits in VRAM. The INT8 GEMM binds this payload in place.
++static ccv_nnc_tensor_t* _ccv_cnnp_int8_weight(void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const ccv_nnc_tensor_param_t info)
++{
++	if (CCV_TENSOR_GET_MEMORY(info.type) != CCV_TENSOR_GPU_MEMORY)
++		return 0;
++	if (CCV_GET_DATA_TYPE(info.datatype) != CCV_16F)
++		return 0;
++	if (ccv_nnc_tensor_nd(info.dim) != 2)
++		return 0;
++	const ssize_t count = ccv_nnc_tensor_count(info);
++	if (count < ((ssize_t)1 << 22))
++		return 0;
++	const int row_length = info.dim[1];
++	if (row_length <= 0 || count % row_length != 0)
++		return 0;
++	ccv_nnc_tensor_param_t cpu_params = info;
++	cpu_params.type = (info.type & 0xfff00000) | CCV_TENSOR_CPU_MEMORY;
++	ccv_nnc_tensor_t* cpu = 0;
++	if (ccv_nnc_tensor_read(handle, name, options, 0, &cpu_params, &cpu) != CCV_IO_FINAL || !cpu)
++	{
++		if (cpu)
++			ccv_nnc_tensor_free(cpu);
++		return 0;
++	}
++	if (getenv("CCV_PARAM_INT8_LOG"))
++		fprintf(stderr, "[INT8-TRY] %s dim=[%d,%d] count=%zd row=%d\n", name, info.dim[0], info.dim[1], count, row_length);
++	if (getenv("CCV_PARAM_INT8_LOG"))
++		fprintf(stderr, "[INT8-READ] %s cpu_type=%x dt=%x\n", name, cpu->type, cpu->info.datatype);
++	// The checkpoint itself may already decode this tensor to a row-wise 8-bit
++	// payload (the small q8p/QX tensors do). Then there is nothing to re-quantise:
++	// copy the encoded bytes verbatim into a device tensor of the same params, which
++	// is exactly the layout the INT8 GEMM consumes.
++	if (CCV_GET_DATA_TYPE(cpu->info.datatype) == CCV_QX)
++	{
++		ccv_nnc_tensor_param_t g_params = cpu->info;
++		g_params.type = (info.type & 0xfff00000) | CCV_TENSOR_GPU_MEMORY;
++		const size_t g_size = ccv_nnc_tensor_data_size_without_padding(g_params);
++		ccv_nnc_tensor_t* q = ccv_nnc_tensor_new(0, g_params, 0);
++		if (q && g_size > 0)
++		{
++			cudaSetDevice(CCV_TENSOR_GET_DEVICE_ID(g_params.type));
++			if (cudaMemcpy(q->data.u8, cpu->data.u8, g_size, cudaMemcpyHostToDevice) == cudaSuccess)
++			{
++				ccv_nnc_tensor_free(cpu);
++				if (getenv("CCV_PARAM_INT8_LOG"))
++					fprintf(stderr, "[INT8-COPY] %s dt=%x size=%zu\n", name, g_params.datatype, g_size);
++				return q;
++			}
++			cudaGetLastError();
++		}
++		if (q)
++			ccv_nnc_tensor_free(q);
++		ccv_nnc_tensor_free(cpu);
++		return 0;
++	}
++	ccv_nnc_tensor_param_t q_params = ccv_nnc_tensor_8i_rowwise(info);
++	const size_t q_size = ccv_nnc_tensor_data_size_without_padding(q_params);
++	uint8_t* const staging = (uint8_t*)malloc(q_size);
++	if (!staging)
++	{
++		ccv_nnc_tensor_free(cpu);
++		return 0;
++	}
++	if (getenv("CCV_PARAM_INT8_LOG"))
++		fprintf(stderr, "[INT8-QL] %s q=%zu staging=%p\n", name, q_size, (void*)staging);
++	const size_t written = ccv_nnc_quantize_8i_rowwise((const void*)cpu->data.u8, cpu_params.datatype, CCV_TENSOR_CPU_MEMORY, (size_t)count, (size_t)row_length, 0, 0, staging, q_size);
++	ccv_nnc_tensor_free(cpu);
++	if (getenv("CCV_PARAM_INT8_LOG"))
++		fprintf(stderr, "[INT8-QD] %s written=%zu\n", name, written);
++	if (written == 0)
++	{
++		free(staging);
++		return 0;
++	}
++	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, q_params, 0);
++	if (!q)
++	{
++		free(staging);
++		return 0;
++	}
++	cudaSetDevice(CCV_TENSOR_GET_DEVICE_ID(q_params.type));
++	if (cudaMemcpy(q->data.u8, staging, q_size, cudaMemcpyHostToDevice) != cudaSuccess)
++	{
++		cudaGetLastError();
++		free(staging);
++		ccv_nnc_tensor_free(q);
++		return 0;
++	}
++	free(staging);
++	if (getenv("CCV_PARAM_INT8_LOG"))
++		fprintf(stderr, "[INT8-LOAD] %s rows=%zu qsize=%zu written=%zu\n", name, (size_t)(count / row_length), q_size, written);
++	return q;
++}
++
+ static inline int _model_tensor_read(const ccv_cnnp_model_t* const self, void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const ccv_nnc_tensor_param_t info, ccv_nnc_tensor_t** const tensor_out)
+ {
++#ifdef HAVE_CUDA
++	if (!*tensor_out && getenv("CCV_PARAM_INT8") && atoi(getenv("CCV_PARAM_INT8")) != 0 &&
++		name && strstr(name, "dit"))
++	{
++		ccv_nnc_tensor_t* const q = _ccv_cnnp_int8_weight(handle, name, options, info);
++		if (q)
++		{
++			*tensor_out = q;
++			return CCV_IO_FINAL;
++		}
++	}
++	if (!*tensor_out && getenv("CCV_PARAM_UM") && atoi(getenv("CCV_PARAM_UM")) != 0 &&
++		name && strstr(name, "dit"))
++	{
++		ccv_nnc_tensor_t* const managed = _ccv_cnnp_managed_tensor(info);
++		if (managed)
++			*tensor_out = managed; // Read straight into the managed buffer.
++	}
++#endif
+ 	if (self->rw.reader)
+ 		return self->rw.reader(handle, name, options, info, tensor_out);
+ 	return ccv_nnc_tensor_read(handle, name, options, 0, &info, tensor_out);
+@@ -169,6 +314,13 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
+ 	{
+ 		const char* const strict = getenv("CCV_READ_STRICT");
+ 		const int strict_on = strict ? (atoi(strict) != 0) : 1;
++		if (name && strcmp(name, "dit") == 0)
++		{
++			void* bt[12];
++			const int frames = backtrace(bt, 12);
++			fprintf(stderr, "[DIT-CALLER] frames=%d\n", frames);
++			backtrace_symbols_fd(bt, frames, 2);
++		}
+ 		fprintf(stderr, "[READ] done %s: ok=%d miss=%d of %d parameters\n", name ? name : "(null)",
+ 			s_ccv_nnc_read_ok, s_ccv_nnc_read_miss, parameter_size);
+ 		if (strict_on && s_ccv_nnc_read_ok == 0 && parameter_size > 0)
+diff --git a/lib/nnc/ccv_nnc_tensor.c b/lib/nnc/ccv_nnc_tensor.c
+index 429e69fde..8e074f630 100644
+--- a/lib/nnc/ccv_nnc_tensor.c
++++ b/lib/nnc/ccv_nnc_tensor.c
+@@ -181,6 +181,12 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
+ 				tensor->data.u8 = (uint8_t*)ptr;
+ 				int fd = open(filename, O_RDONLY, 0);
+ 				cufileread(fd, offset, tensor->data.u8, size);
++				// weights are in VRAM now; drop the page-cache copy so repeated
++				// container starts stop accumulating 10s of GB of dead cache.
++				#ifdef __linux__
++				if (getenv("CCV_FADVISE_DONTNEED"))
++					posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
++				#endif
+ 				close(fd);
+ 				cumemadvisereadmostly(CCV_TENSOR_GET_DEVICE_ID(params.type), tensor->data.u8, size);
+ 				tensor->type |= CCV_MAPPED_MEM; // This denotes the tensor is mapped to CPU, and would prefer a explicit prefetch call.
+@@ -188,6 +194,12 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
+ 				tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
+ 				int fd = open(filename, O_RDONLY, 0);
+ 				cufileread(fd, offset, tensor->data.u8, size);
++				// weights are in VRAM now; drop the page-cache copy so repeated
++				// container starts stop accumulating 10s of GB of dead cache.
++				#ifdef __linux__
++				if (getenv("CCV_FADVISE_DONTNEED"))
++					posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
++				#endif
+ 				close(fd);
+ 			}
+ 		} else
+diff --git a/lib/nnc/cmd/convolution/gpu/ccv_nnc_conv_gpu_cudnn.cu b/lib/nnc/cmd/convolution/gpu/ccv_nnc_conv_gpu_cudnn.cu
+index f14efde0f..bab9766ee 100644
+--- a/lib/nnc/cmd/convolution/gpu/ccv_nnc_conv_gpu_cudnn.cu
++++ b/lib/nnc/cmd/convolution/gpu/ccv_nnc_conv_gpu_cudnn.cu
+@@ -21,6 +21,44 @@ enum {
+ 	CCV_NNC_CMD_CUDNN_CONV_FWD_ALGO_COUNT
+ };
+ 
++
++// ---- conv profiling (CCV_CONV_PROF=1) ----
++// The VAE decoder is a long stack of 3x3 convs and we have no per-layer timing,
++// so every guess about where decode time goes (algorithm, dtype, workspace
++// traffic) is unverifiable.  One line per conv, tagged with the time since the
++// first conv, is enough to bucket calls against the [perf] stage log.
++static int _ccv_nnc_conv_prof_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0)
++	{
++		const char* const v = getenv("CCV_CONV_PROF");
++		cached = v ? (atoi(v) != 0) : 0;
++	}
++	return cached;
++}
++
++static double _ccv_nnc_conv_prof_now(void)
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
++
++static int _ccv_nnc_conv_prof(const int* const key, const double us, const int algo)
++{
++	if (!_ccv_nnc_conv_prof_enabled())
++		return 0;
++	static double t0 = 0;
++	const double now = _ccv_nnc_conv_prof_now();
++	if (t0 == 0)
++		t0 = now;
++	fprintf(stderr, "[CONV-PROF] t=%.3f out=%dx%dx%d inC=%d k=%dx%d wOut=%dxIn%d odt=%x fmt=%d algo=%d us=%.1f\n",
++		now - t0, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
++		key[8], key[9], algo, us);
++	return 0;
++}
++
+ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
+ {
+ 	assert(input_size >= 2);
+@@ -66,15 +104,130 @@ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
+ 			break;
+ 		default: // -1: Using preferences to find a suitable algorithm
+ #if CUDNN_VERSION >= 7000
+-			int algo_count;
+-			cudnnConvolutionFwdAlgoPerf_t perf;
+-			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, 1, &algo_count, &perf));
++			// requestedAlgoCount=1 asks cuDNN for its single "best" guess, and on
++			// Turing/NHWC it lands on IMPLICIT_GEMM for the 3x3 stride-1 fp16 convs
++			// that dominate a VAE decoder -- measured 0.4-1.4 TFLOPS, i.e. far below
++			// what the tensor cores can do.  auto8 asks for the full ranked list and
++			// takes the fastest candidate that fits a workspace budget, so we keep
++			// the winograd/precomp kernels without blowing the VRAM guard.
++			static int auto8 = -1;
++			static size_t ws_budget = 0;
++			if (auto8 < 0)
++			{
++				const char* const v = getenv("CCV_CONV_ALGO");
++				auto8 = (v && strcmp(v, "auto8") == 0);
++				const char* const b = getenv("CCV_CONV_WS_MB");
++				ws_budget = (size_t)(b ? atoi(b) : 768) * 1048576;
++			}
++			int algo_count = 0;
++			cudnnConvolutionFwdAlgoPerf_t perf[8];
++			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, auto8 ? 8 : 1, &algo_count, &perf[0]));
+ 			assert(algo_count > 0);
+-			algo = perf.algo;
++			algo = perf[0].algo;
++			if (auto8)
++			{
++				int i;
++				for (i = 0; i < algo_count; i++)
++					if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= ws_budget)
++					{
++						algo = perf[i].algo;
++						break;
++					}
++				static int s_auto_log = 0;
++				if (s_auto_log < 6)
++				{
++					fprintf(stderr, "[CONV-AUTO] cand=%d pick=%d ws=%zu time=%.3f budget=%zu n=%dx%dx%d c=%d\n",
++						algo_count, (int)algo, perf[i < algo_count ? i : 0].memory, perf[i < algo_count ? i : 0].time,
++						ws_budget, outputs[0]->info.dim[2], outputs[0]->info.dim[3], outputs[0]->info.dim[1], inputs[0]->info.dim[1]);
++					++s_auto_log;
++				}
++			}
+ #else
+ 			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, CUDNN_CONVOLUTION_FWD_PREFER_FASTEST, 0, &algo));
+ #endif
+ 	}
++	// SM75 tuning knob: cuDNN s v7 heuristic (requestedAlgoCount=1) returns
++	// IMPLICIT_GEMM for the 3x3 stride-1 fp16 NHWC convs that dominate the qwen
++	// VAE decoder, and that kernel runs at ~0.8 TFLOPS on Turing (1.5% of the
++	// fp16 tensor core peak).  CCV_CONV_ALGO overrides the choice for that exact
++	// shape class so we can A/B the alternatives without touching the rest.
++	{
++		const char* const conv_algo_env = getenv("CCV_CONV_ALGO");
++		static int s_diag = 0;
++		if (getenv("CCV_CONV_DIAG") && s_diag < 4)
++		{
++			fprintf(stderr, "[CONV-DIAG] nd=%d size=%dx%d dil=%dx%d grp=%d stride=%dx%d wdt=%x cmd_algo=%d\n",
++				size_nd, cmd.info.size.dim[0], cmd.info.size.dim[1],
++				cmd.info.convolution.dilation[0], cmd.info.convolution.dilation[1],
++				cmd.info.convolution.groups, hint.stride.dim[0], hint.stride.dim[1],
++				inputs[1]->info.datatype, cmd.algorithm);
++			++s_diag;
++		}
++		// Default: IMPLICIT_PRECOMP_GEMM for every 3x3 stride-1 fp16 conv.  The
++		// cuDNN heuristic picks IMPLICIT_GEMM here, which measured 2252ms per VAE
++		// decode at 512x768; precomp does the same work in 176ms (12.8x) with a
++		// ~5MB workspace, where winograd needs 140MB and only reaches 670ms.
++		if (size_nd == 2 &&
++			cmd.info.size.dim[0] == 3 && cmd.info.size.dim[1] == 3 &&
++			cmd.info.convolution.dilation[0] <= 1 && cmd.info.convolution.dilation[1] <= 1 &&
++			cmd.info.convolution.groups <= 1 &&
++			hint.stride.dim[0] <= 1 && hint.stride.dim[1] <= 1 &&
++			CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_16F)
++		{
++			int want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
++			size_t want_ws = 0;
++			if (conv_algo_env && strcmp(conv_algo_env, "none") == 0)
++				want = -1;
++			else if (conv_algo_env && strcmp(conv_algo_env, "winograd") == 0)
++				want = CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED;
++			else if (conv_algo_env && strcmp(conv_algo_env, "precomp") == 0)
++				want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
++			else if (conv_algo_env && strcmp(conv_algo_env, "implicit") == 0)
++				want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
++			else if (conv_algo_env && strcmp(conv_algo_env, "fft") == 0)
++				want = CUDNN_CONVOLUTION_FWD_ALGO_FFT_TILING;
++			else if (conv_algo_env && strcmp(conv_algo_env, "auto8") == 0)
++			{
++				const char* const wsb = getenv("CCV_CONV_WS_MB");
++				const size_t ws_budget = (size_t)(wsb ? atoi(wsb) : 768) * 1048576;
++				int algo_count = 0;
++				cudnnConvolutionFwdAlgoPerf_t perf[8];
++				CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, 8, &algo_count, &perf[0]));
++				int i;
++				for (i = 0; i < algo_count; i++)
++					if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= ws_budget)
++					{
++						want = perf[i].algo;
++						want_ws = perf[i].memory;
++						break;
++					}
++				if (i == algo_count)
++					want = perf[0].algo, want_ws = perf[0].memory;
++				static int s_cand_log = 0;
++				if (s_cand_log < 3)
++				{
++					int j;
++					for (j = 0; j < algo_count; j++)
++						fprintf(stderr, "[CONV-CAND] algo=%d ws=%zu t=%.3f status=%d\n",
++							(int)perf[j].algo, perf[j].memory, perf[j].time, (int)perf[j].status);
++					++s_cand_log;
++				}
++			}
++			if (want >= 0)
++			{
++				algo = (cudnnConvolutionFwdAlgo_t)want;
++				static int s_pin_log = 0;
++				if (s_pin_log < 4)
++				{
++					fprintf(stderr, "[CONV-ALGO] %s algo=%d ws=%zu cmd_algo=%d inC=%d outC=%d h=%d w=%d\n",
++						conv_algo_env ? conv_algo_env : "default", (int)algo, want_ws, cmd.algorithm,
++						inputs[0]->info.dim[1], outputs[0]->info.dim[1],
++						outputs[0]->info.dim[2], outputs[0]->info.dim[3]);
++					++s_pin_log;
++				}
++			}
++		}
++	}
+ 	ccv_nnc_tensor_prefetch_async(inputs[0], stream_context);
+ 	ccv_nnc_tensor_prefetch_async(inputs[1], stream_context);
+ 	if (input_size > 2 && inputs[2])
+@@ -100,7 +253,36 @@ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
+ 			workspace = ccv_nnc_stream_context_get_workspace(stream_context, workspace_size, CCV_TENSOR_GPU_MEMORY);
+ 	}
+ 	static const float one = 1, zero = 0;
++	const int prof = _ccv_nnc_conv_prof_enabled();
++	cudaEvent_t prof_ev0 = 0, prof_ev1 = 0;
++	if (prof)
++	{
++		cudaEventCreate(&prof_ev0);
++		cudaEventCreate(&prof_ev1);
++		cudaEventRecord(prof_ev0, 0);
++	}
+ 	CUDNN_ENFORCE(cudnnConvolutionForward(cudnn, &one, a.descriptor, a.data.u8, w.descriptor, weight_data, conv.descriptor, algo, workspace, workspace_size, &zero, b.descriptor, b.data.u8));
++	if (prof)
++	{
++		cudaEventRecord(prof_ev1, 0);
++		cudaEventSynchronize(prof_ev1);
++		float ms = 0;
++		cudaEventElapsedTime(&ms, prof_ev0, prof_ev1);
++		int key[10];
++		key[0] = outputs[0]->info.dim[1];
++		key[1] = outputs[0]->info.dim[2];
++		key[2] = outputs[0]->info.dim[3];
++		key[3] = inputs[0]->info.dim[1];
++		key[4] = cmd.info.size.dim[0];
++		key[5] = cmd.info.size.dim[1];
++		key[6] = inputs[1]->info.dim[0];
++		key[7] = inputs[1]->info.dim[1];
++		key[8] = outputs[0]->info.datatype;
++		key[9] = (int)inputs[0]->info.format;
++		_ccv_nnc_conv_prof(key, (double)ms * 1000.0, (int)algo);
++		cudaEventDestroy(prof_ev0);
++		cudaEventDestroy(prof_ev1);
++	}
+ 	if (input_size > 2 && inputs[2])
+ 	{
+ 		const int w_nd = ccv_nnc_tensor_nd(inputs[1]->info.dim);
+diff --git a/lib/nnc/gpu/ccv_nnc_compat.cu b/lib/nnc/gpu/ccv_nnc_compat.cu
+index 7cf7a0bab..8009b5734 100644
+--- a/lib/nnc/gpu/ccv_nnc_compat.cu
++++ b/lib/nnc/gpu/ccv_nnc_compat.cu
+@@ -4,6 +4,11 @@
+ #include <cufile.h> // For GPUDirect Storage
+ extern "C" {
+ #include <sys/mman.h>
++#ifdef __linux__
++#include <fcntl.h>
++#include <unistd.h>
++#include <time.h>
++#endif
+ #include <nnc/ccv_nnc_easy.h>
+ #include <nnc/_ccv_nnc_stream.h>
+ #include "3rdparty/khash/khash.h"
+@@ -287,6 +292,21 @@ void cumemadvisereadmostly(int device, void* ptr, size_t size)
+ #endif
+ }
+ 
++void cumemadvisecpuowned(int device, void* ptr, size_t size)
++{
++	device = cudevicemap(device);
++	CUDA_ENFORCE(cudaSetDevice(device));
++#if CUDA_VERSION >= 13000
++	cudaMemLocation host_location = { .type = cudaMemLocationTypeHost, .id = 0 };
++	cudaMemLocation device_location = { .type = cudaMemLocationTypeDevice, .id = device };
++	cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, host_location);
++	cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device_location);
++#else
++	cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId);
++	cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device);
++#endif
++}
++
+ void cufree(int device, void* ptr)
+ {
+ 	CUDA_ENFORCE(cudaSetDevice(cudevicemap(device)));
+@@ -346,12 +366,167 @@ void cuunregister(void* ptr)
+ 	CUDA_ENFORCE(cudaHostUnregister(ptr));
+ }
+ 
++// ---------------------------------------------------------------------------
++// Block-level double buffered weight upload on a dedicated copy stream.
++//
++// Uploading a checkpoint tensor on a box without GPUDirect Storage used to be
++// one blocking hop: mmap the whole tensor, cudaMemcpy(H2D), munmap. Reads and
++// copies never overlapped and every tensor needed its own full-size mapping.
++// For a model that does not fit in VRAM (17GB DiT on 10GB) the weights get
++// re-streamed on nearly every step, so that serial read+copy is a large part of
++// the step time.
++//
++// This path instead streams the tensor in fixed blocks through two pinned
++// staging buffers on their own non-blocking copy stream: while the GPU copies
++// block i out of stage A, the CPU is already reading block i+1 into stage B.
++// A block therefore costs max(read, copy) instead of read + copy, and no
++// per-tensor mmap/munmap pair is needed.
++//
++// Knobs: CCV_UPLOAD_CHUNK_MB (default 128), CCV_UPLOAD_LOG to print throughput.
++// Set CCV_UPLOAD_BLOCKS=0 to force the old mmap path.
++// ---------------------------------------------------------------------------
++#define CCV_UPLOAD_STAGES 2
++
++typedef struct {
++	int device;
++	size_t chunk;
++	int usable;
++	cudaStream_t stream;
++	void* stage[CCV_UPLOAD_STAGES];
++	cudaEvent_t copied[CCV_UPLOAD_STAGES];
++} ccv_upload_pipe_t;
++
++static ccv_upload_pipe_t* g_upload_pipe = 0;
++
++static size_t ccv_upload_chunk_bytes(void)
++{
++	static size_t cached = 0;
++	if (cached)
++		return cached;
++	int mb = 128;
++	const char* env = getenv("CCV_UPLOAD_CHUNK_MB");
++	if (env && atoi(env) > 0)
++		mb = atoi(env);
++	if (mb < 4)
++		mb = 4;
++	cached = (size_t)mb * 1024 * 1024;
++	return cached;
++}
++
++static void ccv_upload_pipe_release(ccv_upload_pipe_t* pipe)
++{
++	if (!pipe)
++		return;
++	for (int i = 0; i < CCV_UPLOAD_STAGES; i++)
++	{
++		if (pipe->stage[i])
++			cudaFreeHost(pipe->stage[i]);
++		if (pipe->usable)
++			cudaEventDestroy(pipe->copied[i]);
++	}
++	if (pipe->usable)
++		cudaStreamDestroy(pipe->stream);
++	free(pipe);
++}
++
++static ccv_upload_pipe_t* ccv_upload_pipe_get(const int device, const size_t chunk)
++{
++	if (g_upload_pipe && g_upload_pipe->device != device)
++	{
++		ccv_upload_pipe_release(g_upload_pipe);
++		g_upload_pipe = 0;
++	}
++	if (!g_upload_pipe)
++	{
++		ccv_upload_pipe_t* pipe = (ccv_upload_pipe_t*)calloc(1, sizeof(ccv_upload_pipe_t));
++		pipe->device = device;
++		pipe->chunk = chunk;
++		const cudaError_t stream_err = cudaStreamCreateWithFlags(&pipe->stream, cudaStreamNonBlocking);
++		if (stream_err != cudaSuccess)
++		{
++			free(pipe);
++			return 0;
++		}
++		pipe->usable = 1;
++		for (int i = 0; i < CCV_UPLOAD_STAGES; i++)
++		{
++			const cudaError_t alloc_err = cudaHostAlloc(&pipe->stage[i], chunk, cudaHostAllocPortable);
++			const cudaError_t ev_err = (alloc_err == cudaSuccess) ? cudaEventCreateWithFlags(&pipe->copied[i], cudaEventDisableTiming) : alloc_err;
++			if (alloc_err != cudaSuccess || ev_err != cudaSuccess)
++			{
++				if (alloc_err != cudaSuccess && pipe->stage[i])
++					cudaFreeHost(pipe->stage[i]);
++				pipe->stage[i] = 0;
++				fprintf(stderr, "ccv: block upload unavailable (pinned alloc failed), falling back to mmap\n");
++				cudaGetLastError();
++				ccv_upload_pipe_release(pipe);
++				return 0;
++			}
++		}
++		g_upload_pipe = pipe;
++	}
++	return g_upload_pipe;
++}
++
++// Uploads [file_offset, file_offset + size) into device memory at buf.
++// Returns 1 on success, 0 when the caller should fall back to the mmap path.
++static int cufileupload_blocks(const int fd, const off_t file_offset, void* const buf, const size_t size)
++{
++	if (getenv("CCV_UPLOAD_BLOCKS") && atoi(getenv("CCV_UPLOAD_BLOCKS")) == 0)
++		return 0;
++	int device = 0;
++	if (cudaGetDevice(&device) != cudaSuccess)
++		return 0;
++	const size_t chunk = ccv_upload_chunk_bytes();
++	ccv_upload_pipe_t* pipe = ccv_upload_pipe_get(device, chunk);
++	if (!pipe)
++		return 0;
++	struct timespec t0, t1;
++	clock_gettime(CLOCK_MONOTONIC, &t0);
++	size_t done = 0;
++	int stage = 0;
++	int inflight[CCV_UPLOAD_STAGES] = { 0, 0 };
++	while (done < size)
++	{
++		const size_t left = size - done;
++		const size_t len = (left < chunk) ? left : chunk;
++		if (inflight[stage])
++		{
++			// Stage is only reusable once the GPU is done copying out of it.
++			if (cudaEventSynchronize(pipe->copied[stage]) != cudaSuccess)
++				return 0;
++			inflight[stage] = 0;
++		}
++		const ssize_t got = pread(fd, pipe->stage[stage], len, file_offset + (off_t)done);
++		if (got != (ssize_t)len)
++			return 0; // short read: let the mmap path retry the whole tensor
++		if (cudaMemcpyAsync((uint8_t*)buf + done, pipe->stage[stage], len, cudaMemcpyHostToDevice, pipe->stream) != cudaSuccess)
++			return 0;
++		if (cudaEventRecord(pipe->copied[stage], pipe->stream) != cudaSuccess)
++			return 0;
++		inflight[stage] = 1;
++		// Next iteration reads the other stage while this copy is still running.
++		done += len;
++		stage = (stage + 1) % CCV_UPLOAD_STAGES;
++	}
++	if (cudaStreamSynchronize(pipe->stream) != cudaSuccess)
++		return 0;
++	if (getenv("CCV_UPLOAD_LOG"))
++	{
++		clock_gettime(CLOCK_MONOTONIC, &t1);
++		const double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1000000.0;
++		fprintf(stderr, "ccv: upload %.1f MB in %.1f ms (%.2f GB/s, chunk %zu MB)\n",
++			(double)size / 1048576.0, ms, ms > 0 ? ((double)size / 1073741824.0) / (ms / 1000.0) : 0.0, chunk / 1048576);
++	}
++	return 1;
++}
++
+ void cufileread(const int fd, const off_t file_offset, void* const buf, const size_t size)
+ {
+ 	// GPUDirect Storage (GDS) is only usable when the nvidia-fs kernel module and
+-	// cuFile driver are available. On machines without them (no /dev/gds*, no
++	// the cuFile driver are available. On machines without them (no /dev/gds*, no
+ 	// nvidia-fs module), cuFileHandleRegister always fails with an internal error.
+-	// Detect this once and fall back to mmap+memcpy cleanly instead of logging a
++	// Detect this once and fall back to the block upload instead of logging a
+ 	// spurious error on every checkpoint load.
+ 	static int gds_usable = -1; // -1 = probe, 0 = unavailable, 1 = usable
+ 	if (gds_usable == -1)
+@@ -359,12 +534,14 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
+ 		CUfileError_t init = cuFileDriverOpen();
+ 		gds_usable = (init.err == CU_FILE_SUCCESS) ? 1 : 0;
+ 	}
++	if (gds_usable != 1 && cufileupload_blocks(fd, file_offset, buf, size))
++		return;
+ 	if (gds_usable != 1)
+ 	{
+ 		void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
+ 		if (bufptr != MAP_FAILED)
+ 		{
+-			madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
++			madvise(bufptr, size, MADV_WILLNEED);
+ 			cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
+ 			munmap(bufptr, size);
+ 		}
+@@ -382,11 +559,18 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
+ 	if (status.err != CU_FILE_SUCCESS)
+ 	{
+ 		// GDS not actually usable (driver open succeeded but handle register
+-		// failed: no nvidia-fs / GDS device). Silently fall back to mmap+memcpy.
+-		void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
+-		madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
+-		cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
+-		munmap(bufptr, size);
++		// failed: no nvidia-fs / GDS device). Fall back to the block upload path.
++		if (!cufileupload_blocks(fd, file_offset, buf, size))
++		{
++			void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
++			madvise(bufptr, size, MADV_WILLNEED);
++			cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
++			munmap(bufptr, size);
++		}
++#ifdef __linux__
++		if (getenv("CCV_FADVISE_DONTNEED"))
++			posix_fadvise(fd, file_offset, size, POSIX_FADV_DONTNEED);
++#endif
+ 		return;
+ 	}
+ 	cuFileRead(file_handle, buf, size, file_offset, 0);
+@@ -698,6 +882,51 @@ static void _ccv_nnc_vram_hard_init(void)
+ 		(int)(s_ccv_nnc_vram_cap >> 20), (int)(s_ccv_nnc_vram_total >> 20));
+ }
+ 
++static void* s_ccv_nnc_vram_reserve = 0;
++static size_t s_ccv_nnc_vram_reserve_size = 0;
++static int s_ccv_nnc_vram_reserve_state = 0; // 0 unknown, 1 held, 2 released
++
++// The guard used to abort whenever a tiny allocation could not be served with a 512 MB
++// cushion still free.  That turned a 4 MB cuBLAS workspace growth into a SIGABRT in the
++// middle of the graph (the process then looks hung to the client).  Materialize that
++// cushion instead: keep an emergency block, hand it back to the driver the first time a
++// small allocation would otherwise fail, and never abort for small requests again.
++static void _ccv_nnc_vram_reserve_init(void)
++{
++	if (s_ccv_nnc_vram_reserve_state != 0)
++		return;
++	s_ccv_nnc_vram_reserve_state = 1;
++	const char* const env = getenv("CCV_VRAM_RESERVE_MB");
++	long long mb = env ? atoll(env) : 0;
++	if (mb <= 0)
++		mb = 768;
++	s_ccv_nnc_vram_reserve_size = (size_t)mb * 1024 * 1024;
++	if (cudaMalloc(&s_ccv_nnc_vram_reserve, s_ccv_nnc_vram_reserve_size) != cudaSuccess)
++	{
++		s_ccv_nnc_vram_reserve = 0;
++		s_ccv_nnc_vram_reserve_size = 0;
++		s_ccv_nnc_vram_reserve_state = 2;
++		return;
++	}
++	fprintf(stderr, "[VRAM] emergency reserve held=%ldMB\n", (long)(s_ccv_nnc_vram_reserve_size >> 20));
++}
++
++static int _ccv_nnc_vram_release_reserve(void)
++{
++	if (s_ccv_nnc_vram_reserve_state == 2)
++		return 0;
++	if (s_ccv_nnc_vram_reserve_state == 0)
++		_ccv_nnc_vram_reserve_init();
++	if (!s_ccv_nnc_vram_reserve)
++		return 0;
++	cudaFree(s_ccv_nnc_vram_reserve);
++	s_ccv_nnc_vram_reserve = 0;
++	s_ccv_nnc_vram_reserve_state = 2;
++	fprintf(stderr, "[VRAM] emergency reserve released=%ldMB\n", (long)(s_ccv_nnc_vram_reserve_size >> 20));
++	fflush(stderr);
++	return 1;
++}
++
+ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_bytes, const size_t reclaim_bytes)
+ {
+ 	if (need_bytes == 0)
+@@ -705,6 +934,7 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
+ 	_ccv_nnc_vram_hard_init();
+ 	if (!s_ccv_nnc_vram_hard)
+ 		return;
++	_ccv_nnc_vram_reserve_init();
+ 	size_t free_bytes = 0, total_bytes = 0;
+ 	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+ 		return;
+@@ -732,6 +962,18 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
+ 				(long)(s_ccv_nnc_vram_cap >> 20));
+ 		return;
+ 	}
++	// Small requests (cuBLAS workspaces, tiny activations) only need a few MB: give back the
++	// emergency block and let them through instead of killing the graph.
++	if (need_bytes <= (size_t)256 * 1024 * 1024 && _ccv_nnc_vram_release_reserve())
++	{
++		if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && need_bytes + (size_t)64 * 1024 * 1024 <= free_bytes)
++		{
++			fprintf(stderr, "[VRAM] grow site=%s net=%ldMB served by reserve free=%ldMB\n",
++				(site ? site : "?"), (long)(need_bytes >> 20), (long)(free_bytes >> 20));
++			fflush(stderr);
++			return;
++		}
++	}
+ 	fprintf(stderr, "[VRAM-STOP] site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB cap=%ldMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
+ 		(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),
+ 		(long)(used >> 20), (long)((used_after + need_bytes) >> 20), (long)(free_bytes >> 20),
+diff --git a/lib/nnc/gpu/ccv_nnc_compat.h b/lib/nnc/gpu/ccv_nnc_compat.h
+index 5db98b63c..e472abed8 100644
+--- a/lib/nnc/gpu/ccv_nnc_compat.h
++++ b/lib/nnc/gpu/ccv_nnc_compat.h
+@@ -36,6 +36,7 @@ void cusetprofiler(int state);
+ void cusetdevicemap(const int* const device_map, const int size);
+ void cufileread(const int fd, const off_t file_offset, void* const buf, const size_t size);
+ void* cumallocmanaged(int device, size_t size);
++void cumemadvisecpuowned(int device, void* ptr, size_t size);
+ void cumemadvisereadmostly(int device, void* ptr, size_t size);
+ 
+ // Stream context

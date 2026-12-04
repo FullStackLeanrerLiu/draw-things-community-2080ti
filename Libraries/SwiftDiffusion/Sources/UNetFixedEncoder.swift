@@ -1942,6 +1942,9 @@ extension UNetFixedEncoder {
       let shouldRunLoRASeparately =
         !lora.isEmpty && !isLoHa && runLoRASeparatelyIsPreferred && rankOfLoRA > 0
         && canRunLoRASeparately
+      if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
+        fputs("[LORA-DBG] qwen2_1 rank=\(rankOfLoRA) quant=\(isQuantizedModel) separate=\(canRunLoRASeparately) should=\(shouldRunLoRASeparately) loraFiles=\(lora.map { $0.file }) mergeFiles=\(filesRequireMerge.count)\n", stderr)
+      }
       if shouldRunLoRASeparately {
         configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         (_, fixed) = LoRAQwenImage2_1Fixed(

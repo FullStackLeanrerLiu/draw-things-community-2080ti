@@ -2100,6 +2100,7 @@ extension UNetFromNNC {
     // Size-aware residency: pin the dit on the GPU whenever its weights fit, stream it
     // only when they do not. The version/device-class heuristic above cannot see the
     // checkpoint size and assumes Apple unified memory, so it must not decide alone here.
+    print("[DIT-LOAD] path=\(filePath) footprint=\(ResidencyPolicy.checkpointFootprint(filePath) >> 20)MB ws=\(ResidencyPolicy.workspaceEstimateBytes(width: startWidth * tileScaleFactor, height: startHeight * tileScaleFactor) >> 20)MB")
     let externalOnDemandResolved = ResidencyPolicy.streamingPreferred(
       filePath: filePath,
       workspaceBytes: ResidencyPolicy.workspaceEstimateBytes(
