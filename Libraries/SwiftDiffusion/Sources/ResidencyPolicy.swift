@@ -221,25 +221,34 @@ public enum ResidencyPolicy {
     return total > reservedFreeBytes ? total - reservedFreeBytes : total / 2
   }
 
+  /// Extra headroom kept free when the card is shared: the conv/decode workspace is the
+  /// first thing to go without it, and a request without workspace does not slow down,
+  /// it stops (measured: `[VRAM] workspace need=53MB used=11263MB free=0MB` on repeat,
+  /// then no stage advance at all).
+  public static let contendedReserveBytes: UInt64 = 2560 * 1_048_576
+
   /// The budget a stage is actually judged against: the static rule, capped by what is
-  /// really free on the card after subtracting the same headroom. An external process
-  /// (a game, a photo editor, a second server) shrinks this without any other change.
+  /// *free right now* minus headroom. An external process (a game, a photo editor, a
+  /// second server) shrinks this without any other change.
+  ///
+  /// Free, not free+own. Own bytes are already spoken for by the stage that holds them, so
+  /// adding them back double-books the card: with the DiT pinned at 3930 MB, free+own read
+  /// 9728 MB and admitted an 8371 MB encoder next to it, which is exactly the
+  /// used=11263MB / free=0MB / no-workspace state. A new stage may only claim what nobody
+  /// is holding yet.
   public static var residentBudgetBytes: UInt64 {
     let rule = residentWeightBudgetBytes
     let snapshot = deviceMemorySnapshot
     guard snapshot.total > 0, snapshot.free > 0 else { return rule }
-    // What is actually available to us is what the driver reports as free plus what we are
-    // already holding (we can reuse our own tensors). Judging against the total alone is what
-    // let a second process on the card silently push us into free==0.
-    let available = min(snapshot.total, snapshot.free + snapshot.own)
-    let usable = available > reservedFreeBytes ? available - reservedFreeBytes : 0
-    guard usable < rule else { return rule }
-    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+    let reserve = reservedFreeBytes + (isContended ? contendedReserveBytes : 0)
+    let available = min(snapshot.total, snapshot.free)
+    let usable = available > reserve ? available - reserve : 0
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil, usable < rule {
       print(
-        "[RESIDENCY] contention: external=\(snapshot.external >> 20)MB free=\(snapshot.free >> 20)MB available=\(available >> 20)MB budget=\(usable >> 20)MB (rule=\(rule >> 20)MB) -> degrade"
+        "[RESIDENCY] contention: external=\(snapshot.external >> 20)MB free=\(snapshot.free >> 20)MB own=\(snapshot.own >> 20)MB reserve=\(reserve >> 20)MB budget=\(usable >> 20)MB (rule=\(rule >> 20)MB) -> degrade"
       )
     }
-    return usable
+    return min(usable, rule)
   }
 
   /// True when another process is holding part of the card. Callers use this to pick the
