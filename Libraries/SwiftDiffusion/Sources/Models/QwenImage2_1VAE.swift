@@ -1,3 +1,4 @@
+import Foundation
 import NNC
 
 private func NHWCResnetBlock(inChannels: Int, outChannels: Int, prefix: String) -> Model {
