@@ -166,6 +166,14 @@ private func NHWCQwenImage2_1Decoder(
   usesFlashAttention: Bool
 ) -> Model {
   let x = Input()
+  // DT_QWEN_VAE_UPCAST_IDX selects the up-block where the decoder switches to FP32.
+  // The historical default is channels.count - 4; -1 keeps the whole decoder in FP16.
+  let upcastIndex: Int = {
+    if let raw = ProcessInfo.processInfo.environment["DT_QWEN_VAE_UPCAST_IDX"], let v = Int(raw) {
+      return v
+    }
+    return channels.count - 4
+  }()
   let postQuantConv = Convolution(
     groups: 1, filters: 64, filterSize: [1, 1], hint: Hint(stride: [1, 1]),
     format: .OIHW, name: "post_quant_conv")
@@ -206,7 +214,7 @@ private func NHWCQwenImage2_1Decoder(
       // The final two upsamplers and residual stages can exceed FP16 range.
       // Return to input precision after the final normalization.
       out = conv(Upsample(.nearest, widthScale: 2, heightScale: 2)(out)) + shortcut
-      if i == channels.count - 4, !highPrecisionKeysAndValues {
+      if i == upcastIndex, !highPrecisionKeysAndValues {
         out = out.to(.Float32)
       }
       h *= 2
@@ -370,6 +378,14 @@ private func NCHWQwenImage2_1Decoder(
   channels: [Int], height: Int, width: Int, highPrecisionKeysAndValues: Bool
 ) -> Model {
   let x = Input()
+  // DT_QWEN_VAE_UPCAST_IDX selects the up-block where the decoder switches to FP32.
+  // The historical default is channels.count - 4; -1 keeps the whole decoder in FP16.
+  let upcastIndex: Int = {
+    if let raw = ProcessInfo.processInfo.environment["DT_QWEN_VAE_UPCAST_IDX"], let v = Int(raw) {
+      return v
+    }
+    return channels.count - 4
+  }()
   let postQuantConv = Convolution(
     groups: 1, filters: 64, filterSize: [1, 1], hint: Hint(stride: [1, 1]),
     format: .OIHW, name: "post_quant_conv")
@@ -410,7 +426,7 @@ private func NCHWQwenImage2_1Decoder(
       // The final two upsamplers and residual stages can exceed FP16 range.
       // Return to input precision after the final normalization.
       out = conv(Upsample(.nearest, widthScale: 2, heightScale: 2)(out)) + shortcut
-      if i == channels.count - 4, !highPrecisionKeysAndValues {
+      if i == upcastIndex, !highPrecisionKeysAndValues {
         out = out.to(.Float32)
       }
       h *= 2
