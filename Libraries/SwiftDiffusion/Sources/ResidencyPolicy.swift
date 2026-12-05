@@ -228,17 +228,28 @@ public enum ResidencyPolicy {
     let rule = residentWeightBudgetBytes
     let snapshot = deviceMemorySnapshot
     guard snapshot.total > 0, snapshot.free > 0 else { return rule }
-    let external = snapshot.external
-    guard external > 0 else { return rule }
-    let usable = snapshot.total > external + reservedFreeBytes
-      ? snapshot.total - external - reservedFreeBytes : 0
+    // What is actually available to us is what the driver reports as free plus what we are
+    // already holding (we can reuse our own tensors). Judging against the total alone is what
+    // let a second process on the card silently push us into free==0.
+    let available = min(snapshot.total, snapshot.free + snapshot.own)
+    let usable = available > reservedFreeBytes ? available - reservedFreeBytes : 0
     guard usable < rule else { return rule }
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print(
-        "[RESIDENCY] contention: external=\(external >> 20)MB free=\(snapshot.free >> 20)MB budget=\(usable >> 20)MB (rule=\(rule >> 20)MB) -> degrade"
+        "[RESIDENCY] contention: external=\(snapshot.external >> 20)MB free=\(snapshot.free >> 20)MB available=\(available >> 20)MB budget=\(usable >> 20)MB (rule=\(rule >> 20)MB) -> degrade"
       )
     }
     return usable
+  }
+
+  /// True when another process is holding part of the card. Callers use this to pick the
+  /// *cheap* way of shrinking their own footprint: block-level swapping of the weights
+  /// (graph kept, weights copied in per use) instead of discarding the graph and re-reading
+  /// the checkpoint on demand, which re-reads several GB per step and turns a 3 s step into
+  /// minutes. Anything above 512 MiB counts: a browser with hardware acceleration, a photo
+  /// editor, a game launcher or a second server all sit in that range.
+  public static var isContended: Bool {
+    deviceMemorySnapshot.external > 512 * 1_048_576
   }
 
   /// Directories the server actually has the models mounted in. A client names files with

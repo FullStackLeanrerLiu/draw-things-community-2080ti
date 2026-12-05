@@ -2114,6 +2114,17 @@ extension UNetFromNNC {
     // fits is pinned as before. DT_DIT_OFFLOAD_ALL stays as a manual override (=1 forces
     // partial offload even for a small DiT, =0 forces plain on-demand streaming).
     let offloadAllWeights: Bool = {
+      // Another process is on the card (a game, a photo editor, a second server): shrink to
+      // block-level swapping, where the graph stays and every weight is copied in per use.
+      // This deliberately overrides DT_DIT_OFFLOAD_ALL=0, because that override selects
+      // *full* on-demand streaming, which re-reads several GB of checkpoint per step and
+      // turns a 3 s denoise step into minutes -- it never finishes in practice.
+      if externalOnDemandResolved, ResidencyPolicy.isContended {
+        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+          print("[RESIDENCY] contention on device -> block-level swap instead of full stream")
+        }
+        return true
+      }
       if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
       return externalOnDemandResolved
     }()
