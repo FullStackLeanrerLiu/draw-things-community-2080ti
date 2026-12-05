@@ -2128,6 +2128,17 @@ extension UNetFromNNC {
       if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
       return externalOnDemandResolved
     }()
+    // How much of the model is given up when it does not fit. 1 = every weight tensor (the
+    // safe fallback); n > 1 offloads one weight tensor in n and keeps the rest pinned, so the
+    // per-step stream is 1/n of the checkpoint instead of all of it. Spreading the swap
+    // evenly over the blocks is what turns a full re-upload into a residual one.
+    let offloadStride: Int = {
+      guard let raw = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_STRIDE"],
+        let value = Int(raw), value > 0
+      else { return 1 }
+      return value
+    }()
+    var offloadWeightOrdinal = 0
     if externalOnDemandResolved && offloadAllWeights {
       externalOnDemandPartially = true
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
@@ -2149,7 +2160,9 @@ extension UNetFromNNC {
       // Cards far below the checkpoint size: offload every weight tensor instead of only the
       // attention/FFN projections the table below knows about (auto when the DiT does not fit).
       if offloadAllWeights {
-        return true
+        guard offloadStride > 1 else { return true }
+        offloadWeightOrdinal += 1
+        return offloadWeightOrdinal % offloadStride == 0
       }
       // These are generic for MMDiT.
       if name.contains("c_q") || name.contains("c_k") || name.contains("c_v")  // context q, k, v projection
