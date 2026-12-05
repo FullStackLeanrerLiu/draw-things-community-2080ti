@@ -121,6 +121,93 @@ public enum ResidencyPolicy {
     }
   }
 
+  /// What the card looks like *right now*, split into "free" and "held by somebody else".
+  ///
+  /// `deviceMemoryBytes` is the card's total and says nothing about what else is on it. This
+  /// box also runs games and photo editors, and a second server container can be started
+  /// next to this one; either can own a few hundred MiB to several GiB. A residency decision
+  /// made against the total then over-commits, and the failure mode is not a clean error --
+  /// the request pins until free==0, cuDNN stops getting workspace, and decode drops to a
+  /// fraction of peak (measured 1.7 TFLOPS against a 13.4 TFLOPS FP32 peak).
+  ///
+  /// Our own footprint is subtracted out via the compute-apps list so that growth of our own
+  /// graph is never mistaken for contention. Sampled with a short TTL: nvidia-smi is a
+  /// process spawn and this is consulted once per stage, not per op.
+  public struct DeviceMemorySnapshot: Sendable {
+    public var total: UInt64 = 0
+    public var free: UInt64 = 0
+    public var own: UInt64 = 0
+    public var external: UInt64 { total > free + own ? total - free - own : 0 }
+  }
+
+  private final class MemoryProbe: @unchecked Sendable {
+    static let shared = MemoryProbe()
+    private let lock = NSLock()
+    private var cached = DeviceMemorySnapshot()
+    private var stamp: TimeInterval = 0
+    func read() -> DeviceMemorySnapshot {
+      lock.lock()
+      defer { lock.unlock() }
+      let now = Date().timeIntervalSince1970
+      if stamp > 0, now - stamp < 2.0 { return cached }
+      cached = ResidencyPolicy.queryMemorySnapshot()
+      stamp = now
+      return cached
+    }
+  }
+
+  public static var deviceMemorySnapshot: DeviceMemorySnapshot { MemoryProbe.shared.read() }
+
+  public static var freeDeviceMemoryBytes: UInt64 { deviceMemorySnapshot.free }
+
+  /// Bytes currently held by other processes on the card; 0 when the driver cannot be asked.
+  public static var externalDeviceUsageBytes: UInt64 { deviceMemorySnapshot.external }
+
+  #if !canImport(Metal)
+    private static func nvidiaSmi(_ arguments: [String]) -> [String] {
+      for candidate in ["/usr/bin/nvidia-smi", "/usr/local/nvidia/bin/nvidia-smi"] {
+        guard FileManager.default.isExecutableFile(atPath: candidate) else { continue }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: candidate)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { continue }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+      }
+      return []
+    }
+
+    private static func queryMemorySnapshot() -> DeviceMemorySnapshot {
+      var snapshot = DeviceMemorySnapshot()
+      guard
+        let line = nvidiaSmi(["--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"])
+          .first
+      else { return snapshot }
+      let fields = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+      guard fields.count >= 2, let total = UInt64(fields[0]), let free = UInt64(fields[1]) else {
+        return snapshot
+      }
+      snapshot.total = total * 1_048_576
+      snapshot.free = free * 1_048_576
+      let pid = ProcessInfo.processInfo.processIdentifier
+      var own: UInt64 = 0
+      for row in nvidiaSmi(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]) {
+        let cols = row.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cols.count >= 2, let appPid = Int32(cols[0]), let used = UInt64(cols[1]) else { continue }
+        if appPid == pid { own += used * 1_048_576 }
+      }
+      snapshot.own = own
+      return snapshot
+    }
+  #else
+    private static func queryMemorySnapshot() -> DeviceMemorySnapshot { DeviceMemorySnapshot() }
+  #endif
+
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
   /// 25% of the card stays free for activations, workspace growth and allocator slack.
   /// VRAM kept free for activations, workspace growth and allocator slack.
@@ -132,6 +219,26 @@ public enum ResidencyPolicy {
   public static var residentWeightBudgetBytes: UInt64 {
     let total = deviceMemoryBytes
     return total > reservedFreeBytes ? total - reservedFreeBytes : total / 2
+  }
+
+  /// The budget a stage is actually judged against: the static rule, capped by what is
+  /// really free on the card after subtracting the same headroom. An external process
+  /// (a game, a photo editor, a second server) shrinks this without any other change.
+  public static var residentBudgetBytes: UInt64 {
+    let rule = residentWeightBudgetBytes
+    let snapshot = deviceMemorySnapshot
+    guard snapshot.total > 0, snapshot.free > 0 else { return rule }
+    let external = snapshot.external
+    guard external > 0 else { return rule }
+    let usable = snapshot.total > external + reservedFreeBytes
+      ? snapshot.total - external - reservedFreeBytes : 0
+    guard usable < rule else { return rule }
+    if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print(
+        "[RESIDENCY] contention: external=\(external >> 20)MB free=\(snapshot.free >> 20)MB budget=\(usable >> 20)MB (rule=\(rule >> 20)MB) -> degrade"
+      )
+    }
+    return usable
   }
 
   /// Directories the server actually has the models mounted in. A client names files with
@@ -210,9 +317,14 @@ public enum ResidencyPolicy {
       return true
     }
     let total = bytes + workspaceBytes
-    let stream = total > residentWeightBudgetBytes
+    // Contention-aware residency: when something else has taken part of the card, the
+    // budget is whatever is actually free minus the headroom, not the card's total.
+    // Degrading to block streaming here is the difference between "runs slower" and
+    // "pins until free==0 and then decodes at ~1/10 of peak, or aborts".
+    let budget = residentBudgetBytes
+    let stream = total > budget
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-      print("[RESIDENCY] weights=\(bytes >> 20)MB ws=\(workspaceBytes >> 20)MB total=\(total >> 20)MB budget=\(residentWeightBudgetBytes >> 20)MB stream=\(stream)")
+      print("[RESIDENCY] weights=\(bytes >> 20)MB ws=\(workspaceBytes >> 20)MB total=\(total >> 20)MB budget=\(budget >> 20)MB stream=\(stream)")
     }
     return stream
   }
