@@ -1311,6 +1311,21 @@ extension ModelPreloader {
   func retrieveFirstStageDecoder(firstStage: FirstStage<FloatType>, scale: DeviceCapability.Scale)
     -> Model?
   {
+    // Decode hand-off: the DiT is finished with its weights for this request, but on a dGPU
+    // WeightsCache keeps them pinned as GPU tensors. A 3.9 GiB DiT plus its 1.9 GiB workspace
+    // leaves nothing on an 11 GiB card for the decoder's FP32 activations or for cuDNN's
+    // workspace, and a workspace-starved cuDNN falls back to a direct kernel that runs the
+    // same convolutions an order of magnitude slower. Dropping the cache here costs one
+    // re-upload on the next request and hands the decoder the whole card.
+    if ProcessInfo.processInfo.environment["DT_RELEASE_UNET_BEFORE_DECODE"] != nil,
+      weightsCache.totalSize > 0
+    {
+      let freed = weightsCache.totalSize
+      weightsCache.removeAll()
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] released weights cache before decode = \(freed >> 20)MB")
+      }
+    }
     guard (mode == .preload || mode == .yes) && isEnabled else {
       firstStageDecoder = nil
       return nil
