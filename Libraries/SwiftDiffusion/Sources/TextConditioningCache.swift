@@ -23,6 +23,7 @@ public final class TextConditioningCache {
   private var order: [String] = []
   private var pending:
     (key: String, tensors: [DynamicGraph.Tensor<FloatType>], uncond: Int, cond: Int)? = nil
+  private var pendingAt: Date? = nil
   private var warnedEmpty = false
   private let lock = NSLock()
 
@@ -65,6 +66,8 @@ public final class TextConditioningCache {
   ) -> (tensors: [DynamicGraph.Tensor<FloatType>], tokenLengthUncond: Int, tokenLengthCond: Int)? {
     guard isEnabled else { return nil }
     lock.lock()
+    // 走到这里说明一个新请求开始了：上一次的挂起快照若还在，就是没 flush 掉的残骸。
+    dropPendingLocked("next request began")
     guard let hit = entries[key] else {
       lock.unlock()
       return nil
@@ -94,6 +97,23 @@ public final class TextConditioningCache {
     return (tensors, hit.tokenLengthUncond, hit.tokenLengthCond)
   }
 
+  /// 挂起的快照持有的是 `DynamicGraph.Tensor` 句柄，句柄会把文本塔那张编译图连同
+  /// 7B-q8p 的权重一起钉在显存里（`[VRAM-STOP] site=workspace net=4MB reclaim=0MB
+  /// used=11263MB free=0MB` 就是这么来的）。如果某条生成路径没走到 `flushPending()`
+  /// （当前只有 txt2img 那一条接了缓存，img2img/inpaint 几条根本没接），这个句柄就
+  /// 永远挂着，下一个请求空闲下来仍占着 8.7GB。所以下一个请求进来时必须主动丢掉。
+  /// 调用前必须已持锁。
+  @discardableResult
+  private func dropPendingLocked(_ reason: String) -> Bool {
+    guard pending != nil else { return false }
+    pending = nil
+    pendingAt = nil
+    if tracing {
+      print("[TEXT-CACHE] drop pending (\(reason))")
+    }
+    return true
+  }
+
   /// 记下本次编码产物，等图执行后再落盘。
   public func arm(
     _ key: String, tensors: [DynamicGraph.Tensor<FloatType>], tokenLengthUncond: Int,
@@ -101,7 +121,9 @@ public final class TextConditioningCache {
   ) {
     guard isEnabled else { return }
     lock.lock()
+    dropPendingLocked("re-arm without flush")
     pending = (key, tensors, tokenLengthUncond, tokenLengthCond)
+    pendingAt = Date()
     lock.unlock()
   }
 
@@ -114,6 +136,7 @@ public final class TextConditioningCache {
       return
     }
     pending = nil
+    pendingAt = nil
     lock.unlock()
     let hosts = p.tensors.map { $0.rawValue.toCPU() }
     let shapes = hosts.map { $0.shape }
