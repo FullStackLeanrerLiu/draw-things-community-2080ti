@@ -270,6 +270,62 @@ extension FirstStage {
         __forceTile = true
       }
     }
+    // Decode tiling is decided server-side for every image request; the app's
+    // TiledConfiguration (isEnabled / tileSize / tileOverlap) is deliberately ignored.
+    //
+    // On SM75 (RTX 2080 Ti, 11264 MiB, L2 6 MB) the decoder is cheap only while a tile stays
+    // inside two hardware limits: 512 px of output per axis (latent 32 at scaleFactor 16) and
+    // 1024 latent tokens of area. Crossing the token limit is a cliff, not a slope. Measured
+    // at 1024x1536 on the qwen 2.1 VAE with overlap 2: 12 tiles of 28x28 decode in 2.11s,
+    // 6 tiles of 32x32 (overlap 0) in 1.54s, while 34x34 needs 4.13s, 36x36 3.93s, 38x38 4.63s,
+    // 40x40 5.18s and 48x48 7.15s -- even though 36x36 is 26% of the area of 48x48. The cudnn
+    // algorithm is pinned to IMPLICIT_PRECOMP_GEMM for every 3x3 stride-1 conv, so this is not
+    // an algorithm choice: forcing CCV_CONV_ALGO=auto8, dropping DT_QWEN_VAE_CONCURRENCY to 1
+    // and disabling flash attention all leave 36x36 at ~4.1s, and the CONV-PROF ledger only
+    // moves 1.67s -> 2.01s per three requests. The gap sits in the single-headed 1152-dim
+    // mid-block attention and the elementwise stages, which scale with tile area.
+    // Per-pixel cost is ~0.22-0.25 ms/kpx below the cliff and ~0.45-0.54 ms/kpx above it, so the
+    // policy is simply: minimise the total decoded latent area inside those limits.
+    //
+    // Video latents (shape[0] > 1) are left to their own version-specific tiling further down:
+    // decoding a spatial tile independently would break temporal coherence.
+    if !__forceTile, shape[0] == 1 {
+      let overlap = max(
+        0, ProcessInfo.processInfo.environment["DT_DECODE_TILE_OVERLAP"].flatMap { Int($0) } ?? 2)
+      let tileCap = min(32, max(16, 512 / scaleFactor))
+      // Per axis the cost is ceil((length - 2*overlap)/step) * tile with step = tile - 2*overlap,
+      // which is separable, so each axis is optimised on its own. With overlap 0 this collapses
+      // to "the largest tile that fits". Tiles never grow past tileCap, because growing the tile
+      // is what pushes it over the token cliff -- the overlap has to come out of the step.
+      func bestTile(_ length: Int) -> Int {
+        let inner = max(1, length - overlap * 2)
+        var best = min(length, tileCap)
+        var bestCost = Int.max
+        // Only multiples of 4 are worth considering: they are the extents the conv / elementwise
+        // kernels vectorise on, and the sweep showed off-grid extents are unpredictable (a
+        // 26x27 tile measured 0.74 ms/kpx where 24x24 and 28x28 sit at 0.22-0.24).
+        var tile = 16
+        while tile <= min(tileCap, length) {
+          let step = tile - overlap * 2
+          guard step > 0 else { break }
+          let tiles = (inner + step - 1) / step
+          let cost = tiles * tile
+          if cost < bestCost || (cost == bestCost && tile > best) {
+            bestCost = cost
+            best = tile
+          }
+          tile += 4
+        }
+        return best
+      }
+      let tileWidth = bestTile(startWidth)
+      let tileHeight = bestTile(startHeight)
+      if tileWidth < startWidth || tileHeight < startHeight {
+        decodingTileSize = (0, tileWidth, tileHeight)
+        decodingTileOverlap = overlap
+        __forceTile = true
+      }
+    }
     var tiledDecoding =
       (tiledDecodingConfiguration.isEnabled || __forceTile)
       && (startWidth > decodingTileSize.width || startHeight > decodingTileSize.height)
@@ -2117,7 +2173,10 @@ extension FirstStage {
       (shape[2] - tileOverlap * 2 + (tileSize.width - tileOverlap * 2) - 1)
       / (tileSize.width - tileOverlap * 2)
     let graph = z.graph
-    var decodedRawValues = [Tensor<T>]()
+    // Keep the decoded tiles on the GPU. The old path pushed every tile through toCPU()
+    // (a full stream stall), blended them on the CPU and then uploaded the result again.
+    // With overlap == 0 that blend is a plain copy, so the tiles can be assembled in place.
+    var decodedTiles = [DynamicGraph.Tensor<T>]()
     let resultBatchSize = (shape[0] - 1) * scaleFactor.temporal + 1
     guard !isCancelled.load(ordering: .acquiring) else {
       return graph.variable(
@@ -2135,14 +2194,14 @@ extension FirstStage {
         let xOfs = x * (tileSize.width - tileOverlap * 2) + (x > 0 ? tileOverlap : 0)
         let (inputStartXPad, inputEndXPad) = paddedTileStartAndEnd(
           iOfs: xOfs, length: shape[2], tileSize: tileSize.width, tileOverlap: tileOverlap)
-        decodedRawValues.append(
+        decodedTiles.append(
           internalDecode(
             z[
               0..<batchSize, inputStartYPad..<inputEndYPad, inputStartXPad..<inputEndXPad,
               0..<channels
             ].copied(), causalAttentionMask: causalAttentionMask, decoder: decoder,
             transparentDecoder: transparentDecoder
-          ).rawValue.toCPU())
+          ))
         guard !isCancelled.load(ordering: .acquiring) else {
           return graph.variable(
             Tensor<T>(
@@ -2154,6 +2213,41 @@ extension FirstStage {
       }
     }
     graph.joined()
+    let outputHeight = shape[1] * scaleFactor.spatial
+    let outputWidth = shape[2] * scaleFactor.spatial
+    let tileChannels = decodedTiles.first?.shape[3] ?? outputChannels
+    let decodeTraceEnabled = ProcessInfo.processInfo.environment["DT_DECODE_TRACE"] != nil
+    // Fast path: exact tiling with no overlap means every output pixel is covered by exactly
+    // one tile at weight 1, so the weighted blend below is the identity. Assemble in place on
+    // the device. Anything else (padded border tiles, overlapping tiles, padded channel count)
+    // falls back to the CPU blend so the existing pixel behaviour is untouched.
+    if tileOverlap == 0, tileChannels == outputChannels,
+      shape[1] == yTiles * tileSize.height, shape[2] == xTiles * tileSize.width,
+      resultBatchSize == batchSize
+    {
+      let assembledStart = Date()
+      var assembled = graph.variable(
+        Tensor<T>(.GPU(0), .NHWC(resultBatchSize, outputHeight, outputWidth, outputChannels)))
+      let stepY = tileSize.height * scaleFactor.spatial
+      let stepX = tileSize.width * scaleFactor.spatial
+      for y in 0..<yTiles {
+        for x in 0..<xTiles {
+          let tile = decodedTiles[y * xTiles + x]
+          assembled[
+            0..<resultBatchSize, (y * stepY)..<((y + 1) * stepY),
+            (x * stepX)..<((x + 1) * stepX), 0..<outputChannels
+          ] = tile[0..<resultBatchSize, 0..<stepY, 0..<stepX, 0..<outputChannels].copied()
+        }
+      }
+      if decodeTraceEnabled {
+        print(
+          "[DECODE-TRACE] tiles=\(yTiles * xTiles) size=\(tileSize.width)x\(tileSize.height) "
+            + "assemble=gpu elapsed=\(String(format: "%.2f", Date().timeIntervalSince(assembledStart)))s")
+      }
+      return assembled
+    }
+    let decodeTraceStart = Date()
+    let decodedRawValues = decodedTiles.map { $0.rawValue.toCPU() }
     let (xWeightsAndIndexes, yWeightsAndIndexes) = xyTileWeightsAndIndexes(
       width: shape[2] * scaleFactor.spatial, height: shape[1] * scaleFactor.spatial, xTiles: xTiles,
       yTiles: yTiles,
@@ -2169,11 +2263,16 @@ extension FirstStage {
     let inputChannels = decodedRawValues.first?.shape[3] ?? outputChannels
     result.withUnsafeMutableBytes {
       guard let rfp = $0.baseAddress?.assumingMemoryBound(to: T.self) else { return }
+      let outHeight = shape[1] * scaleFactor.spatial
+      let outWidth = shape[2] * scaleFactor.spatial
       withExtendedLifetime(decodedRawValues) {
-        DispatchQueue.concurrentPerform(iterations: resultBatchSize) { t in
-          var fp =
-            rfp + t * shape[1] * scaleFactor.spatial * shape[2] * scaleFactor.spatial
-            * outputChannels
+        // Parallelise across scanlines instead of across the batch. resultBatchSize is 1 for
+        // every image model, so the old per-batch concurrentPerform ran the whole 1024x1536
+        // blend on a single thread (~0.5s at 12 tiles). Row granularity keeps all cores busy.
+        DispatchQueue.concurrentPerform(iterations: resultBatchSize * outHeight) { iter in
+          let t = iter / outHeight
+          let j = iter % outHeight
+          var fp = rfp + (t * outHeight + j) * outWidth * outputChannels
           let tOffset =
             t * tileSize.width * scaleFactor.spatial * inputChannels * tileSize.height
             * scaleFactor.spatial
@@ -2184,9 +2283,8 @@ extension FirstStage {
             }
             return v
           }
-          for j in 0..<(shape[1] * scaleFactor.spatial) {
-            let yWeightAndIndex = yWeightsAndIndexes[j]
-            for i in 0..<(shape[2] * scaleFactor.spatial) {
+          let yWeightAndIndex = yWeightsAndIndexes[j]
+          for i in 0..<outWidth {
               let xWeightAndIndex = xWeightsAndIndexes[i]
               for k in 0..<outputChannels {
                 fp[k] = 0
@@ -2206,10 +2304,14 @@ extension FirstStage {
                 }
               }
               fp += outputChannels
-            }
           }
         }
       }
+    }
+    if decodeTraceEnabled {
+      print(
+        "[DECODE-TRACE] tiles=\(yTiles * xTiles) size=\(tileSize.width)x\(tileSize.height) "
+          + "overlap=\(tileOverlap) assemble=cpu elapsed=\(String(format: "%.2f", Date().timeIntervalSince(decodeTraceStart)))s")
     }
     return graph.variable(result.toGPU(0))
   }
