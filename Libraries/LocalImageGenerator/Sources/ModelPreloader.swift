@@ -103,6 +103,7 @@ public final class ModelPreloader {
   private var unetVersion: ModelVersion? = nil
   private var unetUpcastAttention: Bool? = nil
   private var unetUsesFlashAttention: UseFlashAttention? = nil
+  private var unetUsesSolAttention = false
   private var unetExternalOnDemand: Bool? = nil
   private var unetInjectControls: Bool? = nil
   private var unetInjectT2IAdapters: Bool? = nil
@@ -134,7 +135,7 @@ public final class ModelPreloader {
   private var activeSentinel: Int = 0
   private let sentinel = ManagedAtomic<Int>(0)
   private var useCoreML: Bool? = nil
-  private var useAppleNeuralEngineFor8BitSModels: Bool? = nil
+  private var useAppleNeuralEngineFor8BitSModels: DeviceCapability.AppleNeuralEngineState? = nil
   private var useMFA: Int? = nil
   private var loraUseCoreML: Bool? = nil
   private var externalStore: JITWeightsLoading = .automatic
@@ -236,9 +237,11 @@ public final class ModelPreloader {
         self.newConfiguration(newConfiguration)
       }
     }
+    // The outer subscriptions must also capture weakly, or the workspace keeps
+    // the preloader and its weights cache alive after the generator is released.
     keepModelInMemorySubscription = workspace.dictionary.subscribe(
       "keep_model_in_memory", of: Int.self
-    ) { value in
+    ) { [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -252,7 +255,7 @@ public final class ModelPreloader {
       }
     }
     useCoreMLSubscription = workspace.dictionary.subscribe("use_coreml", of: Bool.self) {
-      value in
+      [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -266,8 +269,8 @@ public final class ModelPreloader {
       }
     }
     useAppleNeuralEngineFor8BitSModelsSubscription = workspace.dictionary.subscribe(
-      "use_mfa_apple_neural_engine", of: Bool.self
-    ) { value in
+      "use_mfa_apple_neural_engine_v2", of: Int.self
+    ) { [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -281,7 +284,7 @@ public final class ModelPreloader {
       }
     }
     loraUseCoreMLSubscription = workspace.dictionary.subscribe("lora_use_coreml", of: Bool.self) {
-      value in
+      [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -296,7 +299,7 @@ public final class ModelPreloader {
     }
     weightsCacheSizeSubscription = workspace.dictionary.subscribe(
       "total_weights_cache", of: Int.self
-    ) { value in
+    ) { [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -317,7 +320,7 @@ public final class ModelPreloader {
     DeviceCapability.isPartialOffloadPreferred.store(
       externalStore == .alwaysPartially, ordering: .releasing)
     externalStoreSubscription = workspace.dictionary.subscribe("external_store_v2", of: Int.self) {
-      value in
+      [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -331,7 +334,7 @@ public final class ModelPreloader {
       }
     }
     useMFASubscription = workspace.dictionary.subscribe("use_mfa_v4", of: Int.self) {
-      value in
+      [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -345,7 +348,7 @@ public final class ModelPreloader {
       }
     }
     mergeLoRASubscription = workspace.dictionary.subscribe("merge_lora", of: Int.self) {
-      value in
+      [weak self] value in
       queue.async { [weak self] in
         guard let self = self else { return }
         switch value {
@@ -531,6 +534,7 @@ extension ModelPreloader {
     // SD-style preloader cannot synthesize a representative graph yet.
     if modelVersion == .hiDreamO1 || modelVersion == .seedvr2_3b || modelVersion == .seedvr2_7b
       || modelVersion == .ideogram4 || modelVersion == .krea2
+      || modelVersion == .minimaxH3 || modelVersion == .minimaxH3Image
     {
       return
     }
@@ -543,14 +547,19 @@ extension ModelPreloader {
     case .sdxlBase, .sdxlRefiner, .ssd1b:
       conditionalLength = 1280
     case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
-      .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1,
-      .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
-      .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+      .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage,
+      .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .ernieImage, .flux2,
+      .flux2_9b, .flux2_4b,
+      .flux3_5b, .mossImage,
+      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+      .minimaxH3, .minimaxH3Image:
       fatalError()
     }
     let cfgChannels: Int
     let numberOfChannels: Int
     switch modelModifier {
+    case .fl2va, .ref2va:
+      fatalError()
     case .depth, .canny:
       cfgChannels = 2
       numberOfChannels = 5
@@ -621,10 +630,11 @@ extension ModelPreloader {
             + fixedEncoder.encode(
               isCfgEnabled: true, textGuidanceScale: 3.5, guidanceEmbed: 3.5,
               isGuidanceEmbedEnabled: false, distilledGuidanceLayers: 0, modifier: .none,
-              textEncoding: cArr, timesteps: [0], batchSize: batchSize, startHeight: startHeight,
+              textEncoding: cArr, timesteps: [0], audioShiftRatio: 1, batchSize: batchSize,
+              startHeight: startHeight,
               startWidth: startWidth, tokenLengthUncond: 77, tokenLengthCond: 77, lora: [],
               tiledDiffusion: tiledDiffusion, teaCache: teaCache, isBF16: false,
-              injectedControls: [], referenceImages: []
+              injectedControls: [], referenceImages: [], referenceAudios: []
             ).0  // No need to pass lora, one off use.
         }
         let _ = unet.compileModel(
@@ -633,6 +643,7 @@ extension ModelPreloader {
           version: modelVersion, modifier: .none, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           upcastAttention: upcastAttention, usesFlashAttention: usesFlashAttention,
+          usesSolAttention: false, solAttentionStart: 0, solAttentionTau: 0,
           injectControlsAndAdapters: InjectControlsAndAdapters<FloatType>(
             injectControls: false, injectT2IAdapters: false, injectAttentionKV: false,
             injectIPAdapterLengths: [], injectControlModels: []), lora: lora,
@@ -642,7 +653,8 @@ extension ModelPreloader {
           extraProjection: nil,
           injectedControlsAndAdapters: InjectedControlsAndAdapters<FloatType>(
             injectedControls: [], injectedT2IAdapters: [], injectedIPAdapters: [],
-            injectedAttentionKVs: []), referenceImageCount: 0, tiledDiffusion: tiledDiffusion,
+            injectedAttentionKVs: []), referenceImageCount: 0, referenceAudioCount: 0,
+          tiledDiffusion: tiledDiffusion,
           teaCache: teaCache, causalInference: (0, 0), isBF16: false,
           activationQkScaling: [:], activationProjScaling: [:],
           activationFfnProjUpScaling: [:], activationFfnScaling: [:],
@@ -658,6 +670,7 @@ extension ModelPreloader {
         unetVersion = modelVersion
         unetUpcastAttention = upcastAttention
         unetUsesFlashAttention = usesFlashAttention
+        unetUsesSolAttention = false
         unetTokenLengthUncond = 77
         unetTokenLengthCond = 77
         unetModifier = modelModifier
@@ -774,10 +787,12 @@ extension ModelPreloader {
           textModelLoRAPrefix = "__te2"
         case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v, .wurstchenStageC,
           .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-          .qwenImage, .qwenImage2_1,
-          .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2,
-          .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-          .longcatVideoAvatar1_5:
+          .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage,
+          .ernieImage, .flux2,
+          .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
+          .ideogram4,
+          .krea2,
+          .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
           fatalError()
         }
         let tokensTensor = graph.variable(.GPU(0), .C(2 * 77), of: Int32.self)
@@ -816,9 +831,13 @@ extension ModelPreloader {
                     }
                   case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
                     .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-                    .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage,
-                    .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b,
-                    .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+                    .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b,
+                    .cosmos2_5_2_9b, .wan22_5b,
+                    .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage,
+                    .ltx2, .ltx2_3,
+                    .seedvr2_3b,
+                    .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3,
+                    .minimaxH3Image:
                     fatalError()
                   }
                   return loader.mergeLoRA(
@@ -861,9 +880,13 @@ extension ModelPreloader {
                   }
                 case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .svdI2v,
                   .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-                  .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage,
-                  .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b,
-                  .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
+                  .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b,
+                  .cosmos2_5_2_9b, .wan22_5b,
+                  .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2,
+                  .ltx2_3,
+                  .seedvr2_3b,
+                  .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3,
+                  .minimaxH3Image:
                   fatalError()
                 }
                 return .continue(name)
@@ -922,6 +945,34 @@ extension ModelPreloader {
   func stopGenerating() {
     dispatchPrecondition(condition: .onQueue(.main))
     isGenerating = false
+  }
+
+  /// pass42b: 二次调用崩溃防护。gRPC 服务里 LocalImageGenerator/ModelPreloader 是进程级单例，
+  /// 上一轮请求的 DiT/VAE/文本编码器 GPU 资源若因某条路径未走到 consumeUNet/unload 而残留，
+  /// 下一轮 DiT 加载会把物理显存顶到 free=0，触发 ccv [VRAM-STOP] abort（Signal 6）。
+  /// 在每个新请求入口确定性释放单例持有的 GPU 模型；主机内存 WeightsCache 不受影响，仍可跨请求暖复用。
+  /// 仅在 dGPU（Linux/WSL2 11GB 卡）默认启用；DT_RESET_GPU_BETWEEN_REQUESTS=0 可关闭。
+  func releaseGPUResidencyForNewRequest() {
+    guard weightsCache.memorySubsystem == .dGPU else { return }
+    if ProcessInfo.processInfo.environment["DT_RESET_GPU_BETWEEN_REQUESTS"] == "0" { return }
+    let trace = ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil
+    // DiT：先幂等释放 NNC/CoreML GPU 资源，再换空包装，确保 retrieveUNet 因 isLoaded=false 重建。
+    unet.unloadResources()
+    unet = UNetWrapper<FloatType>()
+    // VAE / 文本编码器：置 nil 由 ARC 释放底层 ccv Model 与 GPU 张量；下一轮 retrieve 按需重建。
+    if firstStageDecoder != nil {
+      firstStageDecoder = nil
+      if trace { print("[RESIDENCY] pass42b reset release firstStageDecoder") }
+    }
+    if firstStageEncoder != nil {
+      firstStageEncoder = nil
+      if trace { print("[RESIDENCY] pass42b reset release firstStageEncoder") }
+    }
+    if textModel != nil {
+      textModel = nil
+      if trace { print("[RESIDENCY] pass42b reset release textModel") }
+    }
+    // 注意：不调用 weightsCache.removeAll()——dGPU 下它只清主机 CPU map；GPU 驻留由上面的 Model 释放负责。
   }
 
   public func offloadModels() {
@@ -1025,11 +1076,12 @@ extension ModelPreloader {
     }
   }
 
-  func updateUseAppleNeuralEngineFor8BitSModels(_ value: Bool?) {
+  func updateUseAppleNeuralEngineFor8BitSModels(_ value: Int?) {
     dispatchPrecondition(condition: .onQueue(queue))
     let useAppleNeuralEngineFor8BitSModels =
-      value ?? DeviceCapability.isMFAAppleNeuralEngineFaster
-    DeviceCapability.isMFAAppleNeuralEngineEnabled.store(
+      value.flatMap(DeviceCapability.AppleNeuralEngineState.init(rawValue:))
+      ?? (DeviceCapability.isMFAAppleNeuralEngineFaster ? .appleNeuralEngineAndGPU : .disabled)
+    DeviceCapability.appleNeuralEngineState.store(
       useAppleNeuralEngineFor8BitSModels, ordering: .releasing)
     guard
       self.useAppleNeuralEngineFor8BitSModels != nil
@@ -1167,10 +1219,15 @@ extension ModelPreloader {
             return false
           case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .sdxlBase, .sdxlRefiner, .ssd1b,
             .wurstchenStageB, .wurstchenStageC, .svdI2v, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-            .hiDreamI1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2,
-            .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-            .longcatVideoAvatar1_5:
+            .hiDreamI1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b,
+            .wan22_5b, .zImage, .ernieImage,
+            .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b,
+            .seedvr2_7b,
+            .ideogram4,
+            .krea2, .longcatVideoAvatar1_5:
             return DeviceCapability.isLowPerformance
+          case .minimaxH3, .minimaxH3Image:
+            return true
           }
         case .unet:
           return DeviceCapability.externalOnDemand(
@@ -1227,7 +1284,7 @@ extension ModelPreloader {
     -> [DynamicGraph.Tensor<FloatType>]
   {
     if (mode == .preload || mode == .yes) && isEnabled {
-      if x.1.count > 0 { textModel = x.1[0] }
+      textModel = x.1[0]
       textEncoderFilePaths = textEncoder.filePaths
       textEncoderVersion = textEncoder.version
       textEncoderIsCfgEnabled = textEncoder.isCfgEnabled
@@ -1311,6 +1368,18 @@ extension ModelPreloader {
   func retrieveFirstStageDecoder(firstStage: FirstStage<FloatType>, scale: DeviceCapability.Scale)
     -> Model?
   {
+    // [R21-PASS27] Decode hand-off (restored from r9h r4-src / pass18 backup): on a dGPU
+    // WeightsCache pins GPU tensors; dropping the DiT cache before VAE decode hands the
+    // whole card to the decoder and avoids cuDNN workspace-starvation slow kernels.
+    if ProcessInfo.processInfo.environment["DT_RELEASE_UNET_BEFORE_DECODE"] != nil,
+      weightsCache.totalSize > 0
+    {
+      let freed = weightsCache.totalSize
+      weightsCache.removeAll()
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] released weights cache before decode = \(freed >> 20)MB")
+      }
+    }
     guard (mode == .preload || mode == .yes) && isEnabled else {
       firstStageDecoder = nil
       return nil
@@ -1350,20 +1419,15 @@ extension ModelPreloader {
     sampler: any Sampler<FloatType, UNetWrapper<FloatType>>, scale: DeviceCapability.Scale,
     tokenLengthUncond: Int, tokenLengthCond: Int
   ) -> [UNetWrapper<FloatType>?] {
-    // Stage hand-off, cache side: on a dGPU WeightsCache holds *GPU* tensors, so a warm
-    // text encoder keeps 8+ GiB pinned long after its conditioning was computed. Drop
-    // everything that does not belong to the DiT that is about to run.
+    // [R21-PASS27] Stage hand-off, cache side (restored from r9h): drop cached weights
+    // that do not belong to the DiT about to run. WeightsCache keys are filePath-prefixed.
     if weightsCache.totalSize > 0 {
       weightsCache.removeAll(except: sampler.filePath)
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
         print("[RESIDENCY] weights cache after hand-off = \(weightsCache.totalSize >> 20)MB")
       }
     }
-    // Stage hand-off (sequential loading): the conditioning for this request is already
-    // computed, so the text encoder is dead weight for the rest of the pass. Release it
-    // before the DiT is pulled onto the card, otherwise both stages compete for VRAM and
-    // the residency policy has to stream the DiT — which costs far more than reloading the
-    // encoder from the page cache on the next request.
+    // [R21-PASS27] Release the text encoder before pulling the DiT onto the card.
     if textModel != nil {
       textModel = nil
       textEncoderFilePaths = nil
@@ -1379,6 +1443,7 @@ extension ModelPreloader {
     guard unet.isLoaded, unetFilePath == sampler.filePath, unetModifier == sampler.modifier,
       unetVersion == sampler.version, unetUpcastAttention == sampler.upcastAttention,
       unetUsesFlashAttention == sampler.usesFlashAttention,
+      unetUsesSolAttention == sampler.usesSolAttention,
       unetExternalOnDemand == sampler.externalOnDemand, unetScale == scale,
       unetInjectControls == sampler.injectControls,
       unetInjectT2IAdapters == sampler.injectT2IAdapters,
@@ -1412,6 +1477,7 @@ extension ModelPreloader {
       unetVersion = sampler.version
       unetUpcastAttention = sampler.upcastAttention
       unetUsesFlashAttention = sampler.usesFlashAttention
+      unetUsesSolAttention = sampler.usesSolAttention
       unetExternalOnDemand = sampler.externalOnDemand
       unetInjectControls = sampler.injectControls
       unetInjectT2IAdapters = sampler.injectT2IAdapters
@@ -1426,9 +1492,12 @@ extension ModelPreloader {
     }
     switch sampler.version {
     case .auraflow, .flux1, .hiDreamI1, .hiDreamO1, .hunyuanVideo, .sd3, .sd3Large, .wan21_14b,
-      .wan21_1_3b, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
-      .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5:
+      .wan21_1_3b, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
+      .zImage, .ernieImage,
+      .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
+      .ideogram4,
+      .krea2,
+      .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       let unet: UNetWrapper<FloatType>? = {
         switch x {
         case .success(let x):
@@ -1440,7 +1509,7 @@ extension ModelPreloader {
       }()
       if let unet = unet, sampler.lora.isEmpty || unet.didRunLoRASeparately, let model = unet.model
       {
-        weightsCache.attach(sampler.filePath, from: model.parameters)
+        weightsCache.attach(sampler.filePath + sampler.suffix, from: model.parameters)
       }
       return try x.get().x
     case .kandinsky21, .pixart, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,

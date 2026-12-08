@@ -43,6 +43,8 @@ public struct LocalImageGenerator: ImageGenerator {
   private let tokenizerUMT5Factory: () -> SentencePieceTokenizer
   private let tokenizerQwen25Factory: () -> TiktokenTokenizer
   private let tokenizerQwen3Factory: () -> TiktokenTokenizer
+  private let tokenizerQwen3MinimaxH3Factory: () -> TiktokenTokenizer
+  private let tokenizerQwen35Factory: () -> TiktokenTokenizer
   private let tokenizerMistral3Factory: () -> TiktokenTokenizer
   private let tokenizerGemma3Factory: () -> SentencePieceTokenizer
   public var tokenizerV1: TextualInversionAttentionCLIPTokenizer { tokenizerV1Factory() }
@@ -56,9 +58,11 @@ public struct LocalImageGenerator: ImageGenerator {
   public var tokenizerUMT5: SentencePieceTokenizer { tokenizerUMT5Factory() }
   public var tokenizerQwen25: TiktokenTokenizer { tokenizerQwen25Factory() }
   public var tokenizerQwen3: TiktokenTokenizer { tokenizerQwen3Factory() }
+  public var tokenizerQwen3MinimaxH3: TiktokenTokenizer { tokenizerQwen3MinimaxH3Factory() }
+  public var tokenizerQwen35: TiktokenTokenizer { tokenizerQwen35Factory() }
   public var tokenizerMistral3: TiktokenTokenizer { tokenizerMistral3Factory() }
   public var tokenizerGemma3: SentencePieceTokenizer { tokenizerGemma3Factory() }
-  private let queue: DispatchQueue
+  let queue: DispatchQueue
   private let weightsCache: WeightsCache
   public init(
     queue: DispatchQueue, configurations: FetchedResult<GenerationConfiguration>,
@@ -74,6 +78,8 @@ public struct LocalImageGenerator: ImageGenerator {
     tokenizerUMT5: @autoclosure @escaping () -> SentencePieceTokenizer,
     tokenizerQwen25: @autoclosure @escaping () -> TiktokenTokenizer,
     tokenizerQwen3: @autoclosure @escaping () -> TiktokenTokenizer,
+    tokenizerQwen3MinimaxH3: @autoclosure @escaping () -> TiktokenTokenizer,
+    tokenizerQwen35: @autoclosure @escaping () -> TiktokenTokenizer,
     tokenizerMistral3: @autoclosure @escaping () -> TiktokenTokenizer,
     tokenizerGemma3: @autoclosure @escaping () -> SentencePieceTokenizer
   ) {
@@ -89,6 +95,8 @@ public struct LocalImageGenerator: ImageGenerator {
     tokenizerUMT5Factory = tokenizerUMT5
     tokenizerQwen25Factory = tokenizerQwen25
     tokenizerQwen3Factory = tokenizerQwen3
+    tokenizerQwen3MinimaxH3Factory = tokenizerQwen3MinimaxH3
+    tokenizerQwen35Factory = tokenizerQwen35
     tokenizerMistral3Factory = tokenizerMistral3
     tokenizerGemma3Factory = tokenizerGemma3
     weightsCache = WeightsCache(
@@ -103,11 +111,13 @@ public struct LocalImageGenerator: ImageGenerator {
 extension LocalImageGenerator {
   public static func sampler<FloatType: TensorNumeric & BinaryFloatingPoint>(
     from type: SamplerType, isCfgEnabled: Bool, filePath: String, modifier: SamplerModifier,
-    version: ModelVersion, qkNorm: Bool, dualAttentionLayers: [Int],
+    version: ModelVersion, audioShiftRatio: Float, qkNorm: Bool, dualAttentionLayers: [Int],
     distilledGuidanceLayers: Int, activationQkScaling: [Int: Int],
     activationProjScaling: [Int: Int], activationFfnProjUpScaling: [Int: Int],
     activationFfnScaling: [Int: Int],
-    usesFlashAttention: UseFlashAttention, objective: Denoiser.Objective,
+    usesFlashAttention: UseFlashAttention, usesSolAttention: Bool = false,
+    solAttentionStart: Int = 2, solAttentionTau: Float = 0.5,
+    objective: Denoiser.Objective,
     upcastAttention: Bool, externalOnDemand: Bool, injectControls: Bool, injectT2IAdapters: Bool,
     injectAttentionKV: Bool,
     injectIPAdapterLengths: [Int], lora: [LoRAConfiguration], isGuidanceEmbedEnabled: Bool,
@@ -117,6 +127,7 @@ extension LocalImageGenerator {
     causalInference: (Int, pad: Int), cfgZeroStar: CfgZeroStarConfiguration,
     isBF16: Bool, weightsCache: WeightsCache, of: FloatType.Type
   ) -> any Sampler<FloatType, UNetWrapper<FloatType>> {
+    let usesSolAttention = usesSolAttention && version == .minimaxH3
     let manualSubsteps: (Int) -> [Int] = {
       switch $0 {
       case 1:
@@ -161,10 +172,12 @@ extension LocalImageGenerator {
         700.00, 54.5, 15.886, 7.977, 4.248, 1.789, 0.981, 0.403, 0.173, 0.034, 0.002,
       ]
     case .sd3, .sd3Large, .pixart, .auraflow, .flux1, .kandinsky21, .wurstchenStageB,
-      .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-      .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
-      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5:
+      .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1, .qwenImage,
+      .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b,
+      .mossImage,
+      .cosmos2_5_2b, .cosmos2_5_2_9b,
+      .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5,
+      .minimaxH3, .minimaxH3Image:
       samplingTimesteps = []
       samplingSigmas = []
     }
@@ -180,14 +193,16 @@ extension LocalImageGenerator {
       switch type {
       case .dPMPP2MKarras, .DPMPP2MAYS, .dPMPP2MTrailing:
         return DPMPP2MSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -202,14 +217,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .eulerA, .eulerASubstep, .eulerATrailing, .eulerAAYS:
         return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -224,14 +241,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .DDIM, .dDIMTrailing:
         return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -246,14 +265,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .PLMS:
         return PLMSSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -268,14 +289,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .dPMPPSDEKarras, .dPMPPSDESubstep, .dPMPPSDETrailing, .DPMPPSDEAYS:
         return DPMPPSDESampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -290,14 +313,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .uniPC, .uniPCAYS, .uniPCTrailing:
         return UniPCSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -312,14 +337,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .LCM:
         return LCMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -333,14 +360,16 @@ extension LocalImageGenerator {
           weightsCache: weightsCache)
       case .TCD, .tCDTrailing:
         return TCDSampler<FloatType, UNetWrapper<FloatType>, Denoiser.CosineDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -358,13 +387,15 @@ extension LocalImageGenerator {
     switch type {
     case .dPMPP2MKarras:
       return DPMPP2MSampler<FloatType, UNetWrapper<FloatType>, Denoiser.KarrasDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -382,14 +413,16 @@ extension LocalImageGenerator {
         return DPMPP2MSampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -407,14 +440,16 @@ extension LocalImageGenerator {
         return DPMPP2MSampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedKarrasDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -432,14 +467,16 @@ extension LocalImageGenerator {
         return DPMPP2MSampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedTimestepDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -456,13 +493,15 @@ extension LocalImageGenerator {
       }
     case .dPMPP2MTrailing:
       return DPMPP2MSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -478,13 +517,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .eulerA:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -499,13 +540,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .eulerATrailing:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -524,14 +567,16 @@ extension LocalImageGenerator {
         return EulerASampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -549,14 +594,16 @@ extension LocalImageGenerator {
         return EulerASampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedKarrasDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -574,14 +621,16 @@ extension LocalImageGenerator {
         return EulerASampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedTimestepDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -598,13 +647,15 @@ extension LocalImageGenerator {
       }
     case .DDIM:
       return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -620,13 +671,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .dDIMTrailing:
       return DDIMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -642,13 +695,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .PLMS:
       return PLMSSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -664,13 +719,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .dPMPPSDEKarras:
       return DPMPPSDESampler<FloatType, UNetWrapper<FloatType>, Denoiser.KarrasDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -685,13 +742,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .dPMPPSDETrailing:
       return DPMPPSDESampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -710,14 +769,16 @@ extension LocalImageGenerator {
         return DPMPPSDESampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -735,14 +796,16 @@ extension LocalImageGenerator {
         return DPMPPSDESampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedKarrasDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -760,14 +823,16 @@ extension LocalImageGenerator {
         return DPMPPSDESampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedTimestepDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -784,13 +849,15 @@ extension LocalImageGenerator {
       }
     case .uniPC:
       return UniPCSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -806,14 +873,16 @@ extension LocalImageGenerator {
     case .uniPCAYS:
       if samplingTimesteps.isEmpty && samplingSigmas.isEmpty {
         return UniPCSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -831,14 +900,16 @@ extension LocalImageGenerator {
         return UniPCSampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedKarrasDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -856,14 +927,16 @@ extension LocalImageGenerator {
         return UniPCSampler<
           FloatType, UNetWrapper<FloatType>, Denoiser.AYSLogLinearInterpolatedTimestepDiscretization
         >(
-          filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+          filePath: filePath, modifier: modifier, version: version,
+          audioShiftRatio: audioShiftRatio, qkNorm: qkNorm,
           dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling,
-          usesFlashAttention: usesFlashAttention,
+          usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+          solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
           upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
           injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
           injectAttentionKV: injectAttentionKV,
@@ -880,13 +953,15 @@ extension LocalImageGenerator {
       }
     case .uniPCTrailing:
       return UniPCSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -902,13 +977,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .LCM:
       return LCMSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -921,13 +998,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .TCD:
       return TCDSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -941,13 +1020,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .tCDTrailing:
       return TCDSampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -962,13 +1043,15 @@ extension LocalImageGenerator {
         weightsCache: weightsCache)
     case .eulerASubstep:
       return EulerASampler<FloatType, UNetWrapper<FloatType>, Denoiser.LinearManualDiscretization>(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -986,13 +1069,15 @@ extension LocalImageGenerator {
       return DPMPPSDESampler<
         FloatType, UNetWrapper<FloatType>, Denoiser.LinearManualDiscretization
       >(
-        filePath: filePath, modifier: modifier, version: version, qkNorm: qkNorm,
+        filePath: filePath, modifier: modifier, version: version, audioShiftRatio: audioShiftRatio,
+        qkNorm: qkNorm,
         dualAttentionLayers: dualAttentionLayers, distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling,
-        usesFlashAttention: usesFlashAttention,
+        usesFlashAttention: usesFlashAttention, usesSolAttention: usesSolAttention,
+        solAttentionStart: solAttentionStart, solAttentionTau: solAttentionTau,
         upcastAttention: upcastAttention, externalOnDemand: externalOnDemand,
         injectControls: injectControls, injectT2IAdapters: injectT2IAdapters,
         injectAttentionKV: injectAttentionKV,
@@ -1028,100 +1113,62 @@ extension LocalImageGenerator {
       @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) ->
       Bool
   ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    generate(
+      trace: trace, image: image, scaleFactor: scaleFactor, mask: mask, hints: hints,
+      text: text, negativeText: negativeText, configuration: configuration,
+      fileMapping: fileMapping, keywords: keywords, audioContext: nil,
+      cancellation: cancellation, feedback: feedback)
+  }
 
-    var configuration = configuration
-    // Merging a LoRA into an 8-bit checkpoint dequantizes the generator to f16: q8p goes from
-    // 7045MB on disk to 13312MB declared (607 parameters), which cannot fit an 11GB card at
-    // all, and the merge path materializes those tensors regardless of the streaming flag.
-    // Drop the merge (the same LoRA key mismatch already prevents it from taking effect) and
-    // log it, so the request still completes. DT_LORA_MERGE=keep keeps the old behaviour.
-    let loraFootprint = configuration.model.map { ResidencyPolicy.checkpointFootprint($0) } ?? 0
-    if !configuration.loras.isEmpty, loraFootprint > UInt64(4600) * 1_048_576,
-      ProcessInfo.processInfo.environment["DT_LORA_MERGE"] != "keep",
-      let model = configuration.model,
-      model.contains("_q8p") || model.contains("_i8x")
-    {
-      print(
-        "[LORA] dropped \(configuration.loras.count) lora(s): merging into \(model) needs f16 residency (~\(loraFootprint >> 19)MB) > card"
-      )
-      var configurationBuilder = GenerationConfigurationBuilder(from: configuration)
-      configurationBuilder.loras = []
-      configuration = configurationBuilder.build()
-    }
+  // AVC shares the raw waveform and encoded conditioning across segment calls. Encoding happens
+  // inside the generation branch, alongside image conditioning.
+  func generate(
+    trace: ImageGeneratorTrace,
+    image: Tensor<FloatType>?, scaleFactor: Int, mask: Tensor<UInt8>?,
+    hints: [(ControlHintType, [(AnyTensor, Float)])],
+    text: String, negativeText: String, configuration: GenerationConfiguration,
+    fileMapping: [String: String], keywords: [String],
+    audioContext: AudioConditioningContext?,
+    cancellation: (@escaping () -> Void) -> Void,
+    feedback:
+      @escaping (ImageGeneratorSignpost, Set<ImageGeneratorSignpost>, Tensor<FloatType>?) -> Bool
+  ) -> ([Tensor<FloatType>]?, [Tensor<Float>]?, Int) {
+    // pass37-B: 每请求重置驻留提示（含 KV 阶梯决策），防止持久化 gRPC 服务跨请求泄漏。
     ResidencyPolicy.beginRequest()
-    ResidencyPolicy.noteImageConditioning(image != nil || mask != nil)
-    var hintList = hints
-    // Dev-only repro hook: synthesize a control hint tensor so the shuffle/control graph can
-    // be exercised from the CLI, which has no way to upload hint images.
-    if let spec = ProcessInfo.processInfo.environment["DT_DEBUG_CONTROL_HINT"], !spec.isEmpty {
-      let parts = spec.split(separator: "x")
-      let w = parts.count > 0 ? (Int(parts[0]) ?? 0) : 0
-      let h = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
-      if w >= 64, h >= 64 {
-        let n = w * h * 3
-        var gen = [FloatType](repeating: 0, count: n)
-        for i in 0..<n { gen[i] = FloatType(Double((i * 37) % 256) / 127.5 - 1.0) }
-        let t = Tensor<FloatType>(gen, .CPU, .NHWC(1, h, w, 3))
-        hintList.append((.shuffle, [(t, 1.0)]))
-        print("[DEBUG-HINT] injected shuffle \(w)x\(h)")
-      }
-    }
-    // Measured on this card: a control hint makes the DiT weights resident at f16
-    // (q8p declares 13218MB for a 7045MB checkpoint) and the 11GB card dies in the guard.
-    // i4x (3.9GB) fits and runs. Until the control-injection graph can share the partial
-    // offload store, drop the hints for generators that cannot fit so the request still
-    // returns an image instead of aborting. DT_CONTROL_HINTS=keep forces the old behaviour.
-    let generatorFootprintBytes = configuration.model.map { ResidencyPolicy.checkpointFootprint($0) } ?? 0
-    if !hintList.isEmpty,
-      ProcessInfo.processInfo.environment["DT_CONTROL_HINTS"] != "keep",
-      generatorFootprintBytes > UInt64(4600) * 1_048_576
-    {
-      print(
-        "[CONTROL] dropped \(hintList.count) hint(s): generator \(generatorFootprintBytes >> 20)MB needs f16 residency > card")
-      hintList = []
-    }
-    ResidencyPolicy.noteControlHints(hintList.reduce(0) { $0 + ($1.1.isEmpty ? 0 : 1) })
-    // Any extra conditioning (LoRA, control hints, the inpaint mask) makes the DiT graph
-    // declare its f16 footprint (q8p: 13218MB for 293 parameters) and read every weight
-    // resident, which the 11GB card cannot hold. Forcing the partial-offload store keeps
-    // the weights on host memory so masked/edited requests do not trip the VRAM guard.
-    if generatorFootprintBytes > UInt64(4600) * 1_048_576 {
-      ResidencyPolicy.noteForceGeneratorStreaming("\(generatorFootprintBytes >> 20)MB generator")
-    }
+    // pass42b: 请求边界确定性释放上一轮单例持有的 GPU 模型（DiT/VAE/文本编码器），
+    // 与主机内存 WeightsCache 解耦，防止暖请求物理显存不回落触发 VRAM-STOP abort。
+    modelPreloader.releaseGPUResidencyForNewRequest()
+    TextConditioningCache.shared.resetForNewRequest()
+    // pass43a: 请求结束（成功/throw/早退）清理每请求驻留与 KV 阶梯标量。
+    defer { ResidencyPolicy.endRequest() }
+
     let depth =
-      (hintList.first {
+      (hints.first {
         $0.0 == .depth
       })?.1.first?.0 as? Tensor<FloatType>
 
     let custom: Tensor<FloatType>? =
-      (hintList.first {
+      (hints.first {
         $0.0 == .custom
       })?.1.first?.0 as? Tensor<FloatType>
 
     let shuffles: [(Tensor<FloatType>, Float)] =
-      hintList.first(where: { $0.0 == .shuffle })?.1 as? [(Tensor<FloatType>, Float)] ?? []
+      hints.first(where: { $0.0 == .shuffle })?.1 as? [(Tensor<FloatType>, Float)] ?? []
 
     let poses: [(Tensor<FloatType>, Float)] =
-      hintList.first(where: { $0.0 == .pose })?.1 as? [(Tensor<FloatType>, Float)] ?? []
+      hints.first(where: { $0.0 == .pose })?.1 as? [(Tensor<FloatType>, Float)] ?? []
 
-    let audioHint = hintList.first(where: { $0.0 == .audio })?.1 ?? []
-    let audioTensors = audioHint.compactMap { $0.0 as? Tensor<FloatType> }
-    guard audioTensors.count == audioHint.count else { return (nil, nil, 1) }
-    let audioConditioning: Tensor<FloatType>?
-    if audioTensors.isEmpty {
-      audioConditioning = nil
-    } else {
-      guard audioTensors.count == 2 else { return (nil, nil, 1) }
-      let firstCount = audioTensors[0].shape.reduce(1, *)
-      let latterCount = audioTensors[1].shape.reduce(1, *)
-      var packed = Tensor<FloatType>(.CPU, .C(firstCount + latterCount))
-      packed[0..<firstCount] = audioTensors[0].reshaped(.C(firstCount))
-      packed[firstCount..<(firstCount + latterCount)] =
-        audioTensors[1].reshaped(.C(latterCount))
-      audioConditioning = packed
+    let audioHint = hints.first(where: { $0.0 == .audio })?.1 ?? []
+    // Audio hints carry one Float32 PCM tensor in [channels, samples] order, resampled to
+    // ModelZoo.audioSampleRateForModel. Feature tensors stay inside the model-specific path.
+    let audio = audioHint.first?.0 as? Tensor<Float>
+    if !audioHint.isEmpty {
+      guard audioHint.count == 1, let audio, audio.kind == .CPU, audio.shape.count == 2,
+        audio.shape[0] > 0, audio.shape[1] > 0
+      else { return (nil, nil, 1) }
     }
 
-    var hints: [ControlHintType: AnyTensor] = hintList.reduce(into: [:]) { dict, hint in
+    let hints: [ControlHintType: AnyTensor] = hints.reduce(into: [:]) { dict, hint in
       if hint.0 != .depth, hint.0 != .custom, hint.0 != .shuffle, hint.0 != .pose,
         hint.0 != .audio,
         let tensor = hint.1.first?.0
@@ -1129,18 +1176,36 @@ extension LocalImageGenerator {
         dict[hint.0] = tensor
       }
     }
-    if let audioConditioning {
-      hints[.audio] = audioConditioning
-    }
-
+    // pass41-F1: 图像/参考/控制条件请求必须让视觉/文本编码器走流式（externalOnDemand），
+    // 否则 8B 视觉编码器常驻 8.37GB，多参考图视觉激活会在 DiT 加载前就触发 VRAM-STOP。
+    let hasImageConditioning =
+      image != nil || !shuffles.isEmpty || !poses.isEmpty || depth != nil || custom != nil
+      || !hints.isEmpty
+    ResidencyPolicy.noteImageConditioning(hasImageConditioning)
+    ResidencyPolicy.noteControlHints(hints.count)
+    let rawModelName = configuration.model ?? ""
+    let normalizedModelName =
+      rawModelName.hasSuffix(".ckpt") ? rawModelName : rawModelName + ".ckpt"
     let file =
-      (configuration.model.flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      (configuration.model.flatMap { raw in
+        let candidates = [raw, normalizedModelName]
+        return candidates.first { ModelZoo.isModelDownloaded($0) }
       }) ?? ModelZoo.defaultSpecification.file
+    print("[R21-DIAG] LIG model raw='\(rawModelName)' resolvedFile='\(file)' usedDefaultFallback=\(file == ModelZoo.defaultSpecification.file)")
     let modelVersion = ModelZoo.versionForModel(file)
-    if audioConditioning != nil {
-      guard modelVersion == .longcatVideoAvatar1_5, image != nil, mask == nil
-      else { return (nil, nil, 1) }
+    if audio != nil || audioContext != nil {
+      guard mask == nil else { return (nil, nil, 1) }
+      switch modelVersion {
+      case .longcatVideoAvatar1_5:
+        guard image != nil, configuration.guidanceScale == 1 else { return (nil, nil, 1) }
+      case .minimaxH3:
+        guard
+          ImageGeneratorUtils.modifierForModel(
+            file, LoRAs: configuration.loras.compactMap { $0.file }) == .ref2va
+        else { return (nil, nil, 1) }
+      default:
+        return (nil, nil, 1)
+      }
     }
     let denoiserParameterization: Denoiser.Parameterization
     switch ModelZoo.noiseDiscretizationForModel(file) {
@@ -1163,19 +1228,28 @@ extension LocalImageGenerator {
         configuration.tiledDiffusion
         ? min(configuration.diffusionTileHeight, configuration.startHeight)
         : configuration.startHeight
-      shift = ModelZoo.shiftFor(
-        (width: tiledWidth, height: tiledHeight), version: modelVersion)
+      shift = ModelZoo.shiftFor((width: tiledWidth, height: tiledHeight), version: modelVersion)
     } else {
       shift = Double(configuration.shift)
     }
     let sampling = Sampling(steps: Int(configuration.steps), shift: shift)
-    if audioConditioning != nil {
-      guard let image else { return (nil, nil, 1) }
+    let audioContext =
+      audioContext
+      ?? audio.map { waveform in
+        let encoderFilePath = ModelZoo.audioEncoderForModel(file).map {
+          fileMapping[$0] ?? ModelZoo.filePathForModelDownloaded($0)
+        }
+        return AudioConditioningContext(
+          waveform: waveform, encoderFilePath: encoderFilePath,
+          videoFrames: Int(configuration.numFrames))
+      }
+    // Audio-conditioned LongCat and H3 Ref2VA treat images as references and start from full noise.
+    if let audioContext {
       return generateTextOnly(
         image, scaleFactor: scaleFactor, depth: depth, hints: hints, custom: custom,
         shuffles: shuffles, poses: poses, text: text, negativeText: negativeText,
         configuration: configuration,
-        denoiserParameterization: denoiserParameterization, sampling: sampling,
+        denoiserParameterization: denoiserParameterization, sampling: sampling, audio: audioContext,
         cancellation: cancellation, feedback: feedback)
     }
     guard let image = image else {
@@ -1559,7 +1633,7 @@ extension LocalImageGenerator {
     graph: DynamicGraph, modelVersion: ModelVersion, textEncoderVersion: TextEncoderVersion?,
     modifier: SamplerModifier, paddedTextEncodingLength: Int, text: String, negativeText: String,
     negativePromptForImagePrior: Bool, potentials: [String], T5TextEncoder: Bool, clipL: String?,
-    openClipG: String?, t5: String?, images: Int
+    openClipG: String?, t5: String?, images: Int, audios: Int = 0, videoFrames: Int = 0
   ) -> (
     //  return:
     //  tokensTensors, positionTensors, embedMask, injectedEmbeddings, unconditionalAttentionWeights,
@@ -1683,6 +1757,40 @@ extension LocalImageGenerator {
         result.8 = result.8 - 34
         return result
       }
+    case .minimaxH3:
+      let imagePrefix =
+        (modifier == .fl2va || modifier == .ref2va) && images > 0
+        ? (1...images).map { "<Picture \($0)>: <|vision_start|><|image_pad|><|vision_end|>" }
+          .joined() : ""
+      let audioPrefix = (0..<audios).map { "<Audio \($0 + 1)>: " }.joined()
+      // A reference clip is shown two frames at a time, each pair under the time it is from:
+      // `videoFrames` frames, half a second apart. An odd frame at the end stands alone.
+      let videoPrefix =
+        videoFrames > 0
+        ? "<Video 1>: "
+          + stride(from: 0, to: videoFrames, by: 2).map {
+            String(format: "<%.1f seconds>", Double($0) / 2 + ($0 + 1 < videoFrames ? 0.25 : 0))
+              + "<|vision_start|><|image_pad|><|vision_end|>"
+          }.joined() : ""
+      return tokenize(
+        graph: graph, tokenizer: tokenizerQwen3MinimaxH3,
+        text: videoPrefix + imagePrefix + audioPrefix + (text.isEmpty ? " " : text),
+        negativeText: videoPrefix + imagePrefix + audioPrefix
+          + (negativeText.isEmpty ? " " : negativeText),
+        paddingToken: nil, addSpecialTokens: false, conditionalLength: 5120, modifier: .qwen3,
+        potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
+    case .minimaxH3Image:
+      // Unlike H3, the labels carry no angle brackets. The prompt refers to them as <Picture N>.
+      let imagePrefix =
+        images > 0
+        ? (1...images).map { "Picture \($0): <|vision_start|><|image_pad|><|vision_end|>" }
+          .joined() : ""
+      return tokenize(
+        graph: graph, tokenizer: tokenizerQwen3MinimaxH3,
+        text: imagePrefix + (text.isEmpty ? " " : text),
+        negativeText: imagePrefix + (negativeText.isEmpty ? " " : negativeText),
+        paddingToken: nil, addSpecialTokens: false, conditionalLength: 5120, modifier: .qwen3,
+        potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
     case .zImage:
       let promptWithTemplate =
         "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n"
@@ -1721,6 +1829,27 @@ extension LocalImageGenerator {
         paddingToken: nil, addSpecialTokens: false, conditionalLength: 15360, modifier: .mistral3,
         potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
       return result
+    case .flux3_5b:
+      let promptWithTemplate =
+        "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n"
+      let negativePromptWithTemplate =
+        "<|im_start|>user\n\(negativeText)<|im_end|>\n<|im_start|>assistant\n"
+      return tokenize(
+        graph: graph, tokenizer: tokenizerQwen3, text: promptWithTemplate,
+        negativeText: negativePromptWithTemplate,
+        paddingToken: nil, addSpecialTokens: false, conditionalLength: 20480, modifier: .qwen3,
+        potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
+    case .mossImage:
+      // The Qwen 3.5 chat template trims the content and enables thinking.
+      let promptWithTemplate =
+        "<|im_start|>user\n\(text.trimmingCharacters(in: .whitespacesAndNewlines))<|im_end|>\n<|im_start|>assistant\n<think>\n"
+      let negativePromptWithTemplate =
+        "<|im_start|>user\n\(negativeText.trimmingCharacters(in: .whitespacesAndNewlines))<|im_end|>\n<|im_start|>assistant\n<think>\n"
+      return tokenize(
+        graph: graph, tokenizer: tokenizerQwen35, text: promptWithTemplate,
+        negativeText: negativePromptWithTemplate,
+        paddingToken: nil, addSpecialTokens: false, conditionalLength: 4096, modifier: .qwen3,
+        potentials: potentials, startLength: 0, endLength: 0, maxLength: 0, paddingLength: 0)
     case .flux2_9b, .flux2_4b:
       let promptWithTemplate =
         "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1759,7 +1888,7 @@ extension LocalImageGenerator {
       result.7 = result.7 - 34
       result.8 = result.8 - 34
       return result
-    case .cosmos2_5_2b:
+    case .cosmos2_5_2b, .cosmos2_5_2_9b:
       var result = tokenize(
         graph: graph, tokenizer: tokenizerQwen3, text: text,
         negativeText: negativeText,
@@ -3337,16 +3466,16 @@ extension LocalImageGenerator {
         break
       case .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
         fatalError()
-      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .krea2:
+      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .krea2:
         fatalError()
       case .zImage, .ernieImage:
         fatalError()
-      case .flux2, .flux2_9b, .flux2_4b:
+      case .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage:
         fatalError()
       case .ltx2, .ltx2_3:
         fatalError()
       case .auraflow, .flux1, .kandinsky21, .pixart, .hunyuanVideo, .seedvr2_3b, .seedvr2_7b,
-        .ideogram4:
+        .ideogram4, .minimaxH3, .minimaxH3Image:
         break
       }
     }
@@ -3441,24 +3570,29 @@ extension LocalImageGenerator {
         fatalError()
       case .zImage, .ernieImage:
         fatalError()
-      case .flux2, .flux2_9b, .flux2_4b:
+      case .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage:
         fatalError()
       case .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
         fatalError()
       case .ltx2, .ltx2_3:
         fatalError()
-      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .ideogram4, .krea2:
+      case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .ideogram4, .krea2:
         fatalError()
       case .hunyuanVideo:
         fatalError()
+      case .minimaxH3, .minimaxH3Image:
+        return (nil, [])
       }
     case .canny:
       switch version {
       case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2,
-        .flux2_9b, .flux2_4b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-        .longcatVideoAvatar1_5:
+        .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b,
+        .cosmos2_5_2_9b, .wan22_5b, .zImage,
+        .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3,
+        .seedvr2_3b,
+        .seedvr2_7b,
+        .ideogram4, .krea2, .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
         return (nil, [])
       case .flux1:
         guard
@@ -3482,8 +3616,9 @@ extension LocalImageGenerator {
       switch version {
       case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2:
+        .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .cosmos2_5_2b,
+        .cosmos2_5_2_9b, .seedvr2_3b,
+        .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .mossImage:
         return (nil, [])
       case .longcatVideoAvatar1_5:
         // ai2v: the reference image becomes the clean first latent frame substituted during
@@ -3523,9 +3658,41 @@ extension LocalImageGenerator {
             moments[0..<1, 0..<moments.shape[1], 0..<moments.shape[2], 0..<64].copied())
         }
         return (nil, encoded)
-      case .flux1, .qwenImage, .flux2, .flux2_9b, .flux2_4b:
+      case .minimaxH3Image:
+        let images =
+          (image.map { [$0] } ?? [])
+          + shuffles.filter { $0.1 > 0 }.map { graph.variable($0.0.toGPU(0)) }
+        let encoded = images.map { source in
+          let shape = source.shape
+          var image = source[0..<1, 0..<shape[1], 0..<shape[2], 0..<3].copied()
+          // A reference keeps its size when its short edge is within [1024, 2048]; otherwise it
+          // scales to the nearer bound, independent of the generated size.
+          var height = shape[1]
+          var width = shape[2]
+          let shortEdge = min(height, width)
+          if shortEdge < 1_024 || shortEdge > 2_048 {
+            let scale = Double(shortEdge < 1_024 ? 1_024 : 2_048) / Double(shortEdge)
+            height = max(32, Int((Double(shape[1]) * scale / 32).rounded()) * 32)
+            width = max(32, Int((Double(shape[2]) * scale / 32).rounded()) * 32)
+            image = Upsample(
+              .bilinear, widthScale: Float(width) / Float(shape[2]),
+              heightScale: Float(height) / Float(shape[1]))(image)
+          }
+          // Crop at the top left to whole 2x2 patches of the 16x VAE.
+          if height % 32 != 0 || width % 32 != 0 {
+            height = height / 32 * 32
+            width = width / 32 * 32
+            image = image[0..<1, 0..<height, 0..<width, 0..<3].copied()
+          }
+          let moments = firstStage.encode(image, encoder: nil, cancellation: { _ in }).0
+          return firstStage.scale(
+            moments[0..<1, 0..<moments.shape[1], 0..<moments.shape[2], 0..<24].copied())
+        }
+        return (nil, encoded)
+      case .flux1, .qwenImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b:
         let inputChannels =
-          (version == .flux2 || version == .flux2_9b || version == .flux2_4b) ? 32 : 16
+          (version == .flux2 || version == .flux2_9b || version == .flux2_4b
+            || version == .flux3_5b) ? 32 : 16
         var referenceEncoded = [DynamicGraph.Tensor<FloatType>]()
         if let image = image {
           let encoded = firstStage.encode(image, encoder: nil, cancellation: { _ in }).0
@@ -3563,6 +3730,39 @@ extension LocalImageGenerator {
         }
         return (nil, referenceEncoded)
       }
+    case .fl2va, .ref2va:
+      var images = image.map { [$0] } ?? []
+      images += shuffles.map {
+        graph.variable($0.0.toGPU(0))
+      }
+      let encoded = images.map { image in
+        let shape = image.shape
+        // A reference clip keeps as many frames as the autoencoder takes whole, 17 n + 5; anything
+        // shorter is a picture.
+        let frames = modifier == .ref2va && shape[0] >= 22 ? (shape[0] - 5) / 17 * 17 + 5 : 1
+        var image = image[0..<frames, 0..<shape[1], 0..<shape[2], 0..<3].copied()
+        let height: Int
+        let width: Int
+        if modifier == .fl2va {
+          height = startHeight * 16
+          width = startWidth * 16
+        } else {
+          let scale = min(
+            1, sqrt(Double(startHeight * startWidth * 256) / Double(shape[1] * shape[2])))
+          height = max(32, Int((Double(shape[1]) * scale / 32).rounded()) * 32)
+          width = max(32, Int((Double(shape[2]) * scale / 32).rounded()) * 32)
+        }
+        if height != shape[1] || width != shape[2] {
+          image = Upsample(
+            .bilinear, widthScale: Float(width) / Float(shape[2]),
+            heightScale: Float(height) / Float(shape[1]))(image)
+        }
+        let encoded = firstStage.encode(image, encoder: nil, cancellation: { _ in }).0
+        return firstStage.scale(
+          encoded[0..<encoded.shape[0], 0..<encoded.shape[1], 0..<encoded.shape[2], 0..<24]
+            .copied())
+      }
+      return (nil, encoded)
     case .double, .editing, .inpainting, .none:
       return (nil, [])
     }
@@ -3574,15 +3774,18 @@ extension LocalImageGenerator {
   ) -> DynamicGraph.Tensor<FloatType> {
     switch modifier {
     case .depth, .canny, .qwenimageEditPlus, .qwenimageLayered, .qwenimageEdit2511, .double,
-      .editing, .inpainting, .none:
+      .editing, .inpainting, .none, .fl2va, .ref2va:
       return x
     case .kontext, .kontextKv:
       switch version {
       case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .svdI2v, .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .flux1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b,
-        .flux2,
-        .flux2_9b, .flux2_4b, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+        .hiDreamI1, .hiDreamO1, .wan22_5b, .zImage, .ernieImage, .flux1, .qwenImage, .qwenImage2_1,
+        .cosmos2_5_2b, .cosmos2_5_2_9b, .flux2, .flux2_9b, .flux2_4b, .flux3_5b,
+        .mossImage, .seedvr2_3b,
+        .seedvr2_7b,
+        .ideogram4, .krea2,
+        .minimaxH3, .minimaxH3Image:
         return x
       case .ltx2, .ltx2_3, .longcatVideoAvatar1_5:
         guard let firstFrame = imageCond.1.first else { return x }
@@ -3601,8 +3804,10 @@ extension LocalImageGenerator {
     switch version {
     case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
       .ssd1b, .wurstchenStageB, .wurstchenStageC, .flux1, .hiDreamI1, .hiDreamO1, .qwenImage,
-      .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+      .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b, .zImage, .ernieImage, .flux2,
+      .flux2_9b, .flux2_4b,
+      .flux3_5b, .mossImage,
+      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2, .minimaxH3, .minimaxH3Image:
       return false
     case .svdI2v:
       return true
@@ -3618,17 +3823,20 @@ extension LocalImageGenerator {
     switch version {
     case .v1, .v2, .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
       .ssd1b, .svdI2v, .wurstchenStageB, .wurstchenStageC, .hunyuanVideo, .flux1, .hiDreamI1,
-      .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
-      .flux2_4b,
-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+      .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .wan22_5b,
+      .zImage, .ernieImage, .flux2,
+      .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .minimaxH3Image, .seedvr2_3b, .seedvr2_7b,
+      .ideogram4, .krea2:
       return (1, image, nil)
-    case .ltx2, .ltx2_3:
+    case .ltx2, .ltx2_3, .minimaxH3:
       guard forSample else {
         return (1, image, nil)
       }
       let graph = image.graph
       let batchSize = batchSize.0 - batchSize.1
-      let decodedSize = (batchSize - 1) * 8 + 1
+      let decodedSize =
+        version == .minimaxH3
+        ? (batchSize == 1 ? 1 : (batchSize - 2) / 5 * 17 + 5) : (batchSize - 1) * 8 + 1
       let shape = image.shape
       var repeatedImage = graph.variable(
         .GPU(0), .NHWC(decodedSize, shape[1], shape[2], shape[3]), of: FloatType.self)
@@ -3718,12 +3926,13 @@ extension LocalImageGenerator {
       return (
         batchSize + referenceFrames, referenceFrames
       )
-    case .hunyuanVideo, .auraflow, .flux1, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .cosmos2_5_2b,
-      .kandinsky21,
-      .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .v1, .v2,
-      .wurstchenStageB,
-      .wurstchenStageC, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ltx2, .ltx2_3,
-      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
+    case .hunyuanVideo, .auraflow, .flux1, .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1,
+      .cosmos2_5_2b, .cosmos2_5_2_9b, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase,
+      .sdxlRefiner, .ssd1b,
+      .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .zImage, .ernieImage, .flux2,
+      .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
+      .ideogram4, .krea2,
+      .minimaxH3, .minimaxH3Image:
       return (batchSize, 0)
     }
   }
@@ -3781,7 +3990,7 @@ extension LocalImageGenerator {
       return result
     case .hiDreamI1, .hiDreamO1:
       fatalError()
-    case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .krea2:
+    case .qwenImage, .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .krea2:
       fatalError()
     case .zImage, .ernieImage, .ideogram4:
       fatalError()
@@ -3804,9 +4013,9 @@ extension LocalImageGenerator {
       result[0..<shape[0], 0..<shape[1], 0..<shape[2], shape[3]..<(shape[3] + 64)] =
         imageShuffledMask
       return result
-    case .flux2, .flux2_9b, .flux2_4b:
+    case .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage:
       fatalError()
-    case .ltx2, .ltx2_3:
+    case .ltx2, .ltx2_3, .minimaxH3, .minimaxH3Image:
       fatalError()
     }
   }
@@ -3817,6 +4026,7 @@ extension LocalImageGenerator {
     shuffles: [(Tensor<FloatType>, Float)], poses: [(Tensor<FloatType>, Float)],
     text: String, negativeText: String, configuration: GenerationConfiguration,
     denoiserParameterization: Denoiser.Parameterization, sampling: Sampling,
+    audio: AudioConditioningContext? = nil,
     colorCalibrationReference: Tensor<FloatType>? = nil,
     colorCalibrationMask: Tensor<UInt8>? = nil,
     cancellation: (@escaping () -> Void) -> Void,
@@ -3836,12 +4046,20 @@ extension LocalImageGenerator {
         modelPreloader.endMFAGuard()
       }
     }
+    let rawModelName = configuration.model ?? ""
+    let normalizedModelName =
+      rawModelName.hasSuffix(".ckpt") ? rawModelName : rawModelName + ".ckpt"
     let file =
-      (configuration.model.flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      (configuration.model.flatMap { raw in
+        let candidates = [raw, normalizedModelName]
+        return candidates.first { ModelZoo.isModelDownloaded($0) }
       }) ?? ModelZoo.defaultSpecification.file
+    print("[R21-DIAG] LIG model raw='\(rawModelName)' resolvedFile='\(file)' usedDefaultFallback=\(file == ModelZoo.defaultSpecification.file)")
     let modifier = ImageGeneratorUtils.modifierForModel(
       file, LoRAs: configuration.loras.compactMap(\.file))
+    let shuffles =
+      modifier == .fl2va
+      ? Array(shuffles.filter { $0.1 > 0 }.prefix(1)) : shuffles.filter { $0.1 > 0 }
     let modelVersion = ModelZoo.versionForModel(file)
     let inputImage = image
     let image: Tensor<FloatType>?
@@ -3854,27 +4072,6 @@ extension LocalImageGenerator {
     } else {
       image = inputImage
       videoContinuationFrames = nil
-    }
-    let audioConditioning: [Tensor<FloatType>]
-    if let packedAudio = hints[.audio] {
-      let packedAudioTensor = Tensor<FloatType>(packedAudio)
-      let audioBlockSize = 5 * 1_280
-      let firstCount = 5 * audioBlockSize
-      let latentFrames = (Int(configuration.numFrames) - 1) / 4 + 1
-      let latterFrames = latentFrames - 1
-      let latterWidth = 8 * audioBlockSize
-      let latterCount = latterFrames * latterWidth
-      guard packedAudioTensor.shape.reduce(1, *) == firstCount + latterCount else {
-        return (nil, nil, 1)
-      }
-      let flattenedAudio = packedAudioTensor.reshaped(.C(firstCount + latterCount))
-      let audioFirst = flattenedAudio[0..<firstCount].copied().reshaped(
-        .HWC(1, 1, firstCount))
-      let audioLatter = flattenedAudio[firstCount..<(firstCount + latterCount)].copied().reshaped(
-        .HWC(1, latterFrames, latterWidth))
-      audioConditioning = [audioFirst, audioLatter]
-    } else {
-      audioConditioning = []
     }
     let colorCalibrationReference = colorCalibrationReference ?? image
     let textEncoderVersion = ModelZoo.textEncoderVersionForModel(file)
@@ -3906,10 +4103,6 @@ extension LocalImageGenerator {
       ModelZoo.autoencoderForModel(file).flatMap {
         ModelZoo.isModelDownloaded($0) ? $0 : nil
       } ?? ImageGeneratorUtils.defaultAutoencoder
-    // Tell the residency policy how big the generator is, so the encoder knows whether it
-    // may stay pinned: a 17 GiB edit DiT leaves no room for both.
-    ResidencyPolicy.preparePipeline(
-      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     // Always enable for Hunyuan.
     let isGuidanceEmbedEnabled =
       ModelZoo.guidanceEmbedForModel(file) && configuration.speedUpWithGuidanceEmbed
@@ -3946,23 +4139,11 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
-        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
-        }
         let loraVersion = LoRAZoo.versionForModel(file)
-        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
-        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
-        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          LoRAZoo.specificationForModel(file) == nil
-            || modelVersion == loraVersion || refinerVersion == loraVersion
+          modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else {
-          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
-          }
-          return nil
-        }
+        else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -3971,8 +4152,7 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
-          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -4005,10 +4185,15 @@ extension LocalImageGenerator {
       if !DeviceCapability.isMFAAttentionFaster {
         DynamicGraph.flags.insert(.disableMFAAttention)
       }
-      if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+      switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+      case .disabled:
         DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-      } else {
+      case .appleNeuralEngineOnly:
         DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+      case .appleNeuralEngineAndGPU:
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
       }
     }
     var signposts = Set<ImageGeneratorSignpost>([
@@ -4062,8 +4247,6 @@ extension LocalImageGenerator {
         widthScale: configuration.startWidth, heightScale: configuration.startHeight),
       variant: .unet, injectedControls: 0,
       is8BitModel: is8BitModel && (canRunLoRASeparately || lora.isEmpty))
-    ResidencyPolicy.preparePipeline(
-      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     let textEncoderExternalOnDemand = modelPreloader.externalOnDemand(
       version: modelVersion,
       scale: DeviceCapability.Scale(
@@ -4081,7 +4264,7 @@ extension LocalImageGenerator {
       variant: .diffusionMapping, injectedControls: 0)
     let batchSize =
       ImageGeneratorUtils.isVideoModel(modelVersion) || modelVersion == .seedvr2_3b
-        || modelVersion == .seedvr2_7b
+        || modelVersion == .seedvr2_7b || modelVersion == .minimaxH3Image
       ? 1 : Int(configuration.batchSize)
     precondition(batchSize > 0)
     let textGuidanceScale = configuration.guidanceScale
@@ -4165,13 +4348,17 @@ extension LocalImageGenerator {
     let sampler = LocalImageGenerator.sampler(
       from: configuration.sampler, isCfgEnabled: isCfgEnabled,
       filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
-      version: modelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+      version: modelVersion,
+      audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift), qkNorm: qkNorm,
+      dualAttentionLayers: dualAttentionLayers,
       distilledGuidanceLayers: distilledGuidanceLayers,
       activationQkScaling: activationQkScaling,
       activationProjScaling: activationProjScaling,
       activationFfnProjUpScaling: activationFfnProjUpScaling,
       activationFfnScaling: activationFfnScaling,
-      usesFlashAttention: usesFlashAttention,
+      usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
+      solAttentionStart: Int(configuration.solAttentionStart),
+      solAttentionTau: configuration.solAttentionTau,
       objective: modelObjective,
       upcastAttention: modelUpcastAttention,
       externalOnDemand: externalOnDemand, injectControls: canInjectControls,
@@ -4202,6 +4389,21 @@ extension LocalImageGenerator {
       firstPassAudioHeight = 0
     } else {
       switch modelVersion {
+      case .minimaxH3:
+        firstPassChannels = 24
+        firstPassScaleFactor = 16
+        firstPassStartWidth =
+          (hiresFixEnabled ? Int(configuration.hiresFixStartWidth) : Int(configuration.startWidth))
+          * 4
+        firstPassStartHeight =
+          (hiresFixEnabled
+            ? Int(configuration.hiresFixStartHeight) : Int(configuration.startHeight))
+          * 4
+        let frames = Int(configuration.numFrames)
+        let latentFrames =
+          frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2
+        firstPassAudioHeight = MiniMaxH3AudioHeight(
+          videoLatentFrames: latentFrames, latentWidth: firstPassStartWidth)
       case .hiDreamO1:
         firstPassChannels = 3 * 32 * 32
         firstPassScaleFactor = 32
@@ -4212,6 +4414,17 @@ extension LocalImageGenerator {
           (hiresFixEnabled
             ? Int(configuration.hiresFixStartHeight) : Int(configuration.startHeight))
           * 2
+        firstPassAudioHeight = 0
+      case .minimaxH3Image:
+        firstPassChannels = 24
+        firstPassScaleFactor = 16
+        firstPassStartWidth =
+          (hiresFixEnabled ? Int(configuration.hiresFixStartWidth) : Int(configuration.startWidth))
+          * 4
+        firstPassStartHeight =
+          (hiresFixEnabled
+            ? Int(configuration.hiresFixStartHeight) : Int(configuration.startHeight))
+          * 4
         firstPassAudioHeight = 0
       case .qwenImage2_1:
         firstPassChannels = 64
@@ -4225,7 +4438,8 @@ extension LocalImageGenerator {
           * 4
         firstPassAudioHeight = 0
       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .zImage, .seedvr2_3b, .seedvr2_7b, .krea2,
+        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .seedvr2_3b,
+        .seedvr2_7b, .krea2,
         .longcatVideoAvatar1_5:
         firstPassChannels = 16
         firstPassScaleFactor = 8
@@ -4237,7 +4451,7 @@ extension LocalImageGenerator {
             ? Int(configuration.hiresFixStartHeight) : Int(configuration.startHeight))
           * 8
         firstPassAudioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ideogram4:
         firstPassChannels = 32
         firstPassScaleFactor = 8
         firstPassStartWidth =
@@ -4342,6 +4556,12 @@ extension LocalImageGenerator {
         for: ModelZoo.filePathForModelDownloaded(diffusionMappingFile), graph: graph)
     }
     let potentials = lora.map { ($0.file as NSString).lastPathComponent }
+    // A clip on the canvas is a reference video for MiniMax H3 Ref2VA, when it is long enough for
+    // the autoencoder to take (17 n + 5 frames). The text encoder sees two of its frames a second.
+    let referenceClipStride = MiniMaxH3Configuration.framesPerSecond / 2
+    let referenceClipSamples =
+      modifier == .ref2va && (image?.shape[0] ?? 1) >= 22
+      ? ((image?.shape[0] ?? 1) - 1) / referenceClipStride + 1 : 0
     let (
       tokensTensors, positionTensors, embedMask, injectedEmbeddings, unconditionalAttentionWeights,
       attentionWeights, hasNonOneWeights, tokenLengthUncond, tokenLengthCond, lengthsOfUncond,
@@ -4355,7 +4575,8 @@ extension LocalImageGenerator {
       clipL: configuration.separateClipL ? (configuration.clipLText ?? "") : nil,
       openClipG: configuration.separateOpenClipG ? (configuration.openClipGText ?? "") : nil,
       t5: configuration.separateT5 ? (configuration.t5Text ?? "") : nil,
-      images: (image == nil ? 0 : 1) + shuffles.count
+      images: (image == nil || referenceClipSamples > 0 ? 0 : 1) + shuffles.count,
+      audios: audio == nil ? 0 : 1, videoFrames: referenceClipSamples
     )
     return graph.withNoGrad {
       let injectedTextEmbeddings = generateInjectedTextEmbeddings(
@@ -4368,7 +4589,7 @@ extension LocalImageGenerator {
       var (tokenLengthUncond, tokenLengthCond) = ControlModel<FloatType>.modifyTextEmbeddings(
         tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
         injecteds: injectedTextEmbeddings)
-      let tokenLength = max(tokenLengthUncond, tokenLengthCond)
+      var tokenLength = max(tokenLengthUncond, tokenLengthCond)
       let textEncoder = TextEncoder<FloatType>(
         filePaths: textEncoderFiles.map { ModelZoo.filePathForModelDownloaded($0) },
         version: modelVersion, textEncoderVersion: textEncoderVersion,
@@ -4383,31 +4604,113 @@ extension LocalImageGenerator {
       }
       let textImages: [DynamicGraph.Tensor<FloatType>]
       if modifier == .kontext || modifier == .kontextKv || modifier == .qwenimageEditPlus
-        || modifier == .qwenimageEdit2511
+        || modifier == .qwenimageEdit2511 || modifier == .fl2va || modifier == .ref2va
       {
-        textImages = (image.map { [$0] } ?? []) + shuffles.map { graph.variable($0.0) }
+        var canvasImages = image.map { [$0] } ?? []
+        if referenceClipSamples > 0, let image = image {
+          // The reference clip's sampled frames, in pairs as the prompt labels them.
+          let shape = image.shape
+          canvasImages = stride(from: 0, to: referenceClipSamples, by: 2).map { sample in
+            let first = image[
+              (sample * referenceClipStride)..<(sample * referenceClipStride + 1), 0..<shape[1],
+              0..<shape[2], 0..<3
+            ].copied()
+            guard sample + 1 < referenceClipSamples else { return first }
+            return Functional.concat(
+              axis: 0, first,
+              image[
+                ((sample + 1) * referenceClipStride)..<((sample + 1) * referenceClipStride + 1),
+                0..<shape[1], 0..<shape[2], 0..<3
+              ].copied())
+          }
+        }
+        textImages = canvasImages + shuffles.map { graph.variable($0.0) }
       } else {
         textImages = image.map { [$0] } ?? []
       }
-      // Kick off an async read-ahead of the DiT + VAE weights *before* the encoder runs.
-      // Text encoding is 2.6-6.4s of GPU work during which the disk is idle; use it to
-      // stage the next two pipeline stages into page cache instead of paying for it later.
-      WeightPrefetch.warm([
-        ModelZoo.filePathForModelDownloaded(file),
-        ModelZoo.filePathForModelDownloaded(autoencoderFile)
-      ])
+      // 文本 conditioning 进程级缓存（pass37-A 修复）：
+      // 1) 只有纯文生图（无参考图/控制/音频/姿态/校准/注入嵌入）才允许命中。图像条件请求的
+      //    conditioning 含参考图像素与视觉 token，旧键只记图片数量与尺寸，同数量不同图会错误命中
+      //    上一张参考图的条件，表现为“enc 缓存后进入 DiT 输出不变/冻结”。这类请求直接绕过缓存。
+      // 2) 键补 clipSkip / textEncoderVersion / 内容指纹，避免同模型不同编码器配置串味。
+      // 3) 命中后回填 tokenLength（旧代码把命中前的预估值传给 repeatConditions）。
+      // pass37-B: 实时显存阶梯（KVLadder + DeviceMemoryProbe）。
+      // 多参考图大 KV / edit 2509 等大 DiT 场景：用真实空闲显存决定 KV 精度档位、
+      // DiT 块级换出与参考图缩放；决策写入 PipelineHint 供 UNetProtocol 落地。
+      do {
+        var refSizes: [(Int, Int)] = []
+        if let img = image {
+          let s = img.shape
+          if s.count >= 4 { refSizes.append((s[2], s[1])) }
+          else if s.count == 3 { refSizes.append((s[1], s[0])) }
+        }
+        for sh in shuffles {
+          let s = sh.0.shape
+          if s.count >= 4 { refSizes.append((s[2], s[1])) }
+          else if s.count == 3 { refSizes.append((s[1], s[0])) }
+        }
+        let snap = DeviceMemoryProbe.snapshot()
+        let freeBytes = UInt64(max(0, snap.freeBytes))
+        let avail: UInt64 = snap.isValid
+          ? (freeBytes > ResidencyPolicy.reservedFreeBytes
+             ? freeBytes - ResidencyPolicy.reservedFreeBytes : 0)
+          : ResidencyPolicy.residentWeightBudgetBytes
+        let ditBytes = ResidencyPolicy.checkpointFootprint(file)
+        let wsBytes = ResidencyPolicy.workspaceEstimateBytes(
+          width: firstPassStartWidth, height: firstPassStartHeight)
+        let plan = KVLadder.resolve(
+          referenceSizes: refSizes, ditBytes: ditBytes, workspaceBytes: wsBytes,
+          availableBytes: avail)
+        let hotWindowMB = plan.ditMode == .uniBlockSwap
+          ? Int(ResidencyPolicy.hotWindowBudgetBytes() >> 20) : 0
+        ResidencyPolicy.recordKVPlan(
+          precision: plan.precision.rawValue,
+          ditBlockSwap: plan.ditMode == .uniBlockSwap,
+          referenceScale: plan.referenceScale, layerWindowMB: hotWindowMB,
+          summary: plan.steps.joined(separator: " "))
+        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+          print(
+            "[KV-LADDER] refs=\(refSizes.count) kv=\(plan.kvBytes >> 20)MB "
+              + "dit=\(plan.ditResidentBytes >> 20)MB ws=\(plan.workspaceBytes >> 20)MB "
+              + "avail=\(plan.availableBytes >> 20)MB steps=\(plan.steps.joined(separator: " "))"
+          )
+        }
+      }
+      let cacheImageInputCount =
+        (image == nil ? 0 : 1) + shuffles.count + (audio == nil ? 0 : 1)
+        + (depth == nil ? 0 : 1) + (custom == nil ? 0 : 1) + hints.count + poses.count
+        + (colorCalibrationReference == nil ? 0 : 1) + (colorCalibrationMask == nil ? 0 : 1)
+        + injectedEmbeddings.count + injectedTextEmbeddings.count
+      let textCacheEligible = cacheImageInputCount == 0
       let textEncodingCacheKey = TextConditioningCache.shared.key(
         version: "\(modelVersion)",
         encoder: textEncoderFiles, text: text, negativeText: negativeText, loras: potentials,
-        modifier: "\(modifier)", guidanceEmbed: guidanceEmbed, batchSize: batchSize,
-        images: (image == nil ? 0 : 1) + shuffles.count, paddedLength: paddedTextEncodingLength,
-        width: firstPassStartWidth, height: firstPassStartHeight)
+        modifier: "\(modifier)|v=\(referenceClipSamples)|a=\(audio == nil ? 0 : 1)",
+        guidanceEmbed: guidanceEmbed, batchSize: batchSize,
+        images: (image == nil || referenceClipSamples > 0 ? 0 : 1) + shuffles.count,
+        paddedLength: paddedTextEncodingLength,
+        width: firstPassStartWidth, height: firstPassStartHeight,
+        clipSkip: clipSkip, textEncoderVersion: "\(textEncoderVersion)",
+        contentFingerprint: textCacheEligible ? "" : "image-conditioned")
       let textEncodings: [DynamicGraph.Tensor<FloatType>]
-      if let cached = TextConditioningCache.shared.lookup(textEncodingCacheKey, graph: graph) {
+      if textCacheEligible,
+        let cached = TextConditioningCache.shared.lookup(textEncodingCacheKey, graph: graph)
+      {
         tokenLengthUncond = cached.tokenLengthUncond
         tokenLengthCond = cached.tokenLengthCond
+        tokenLength = max(tokenLengthUncond, tokenLengthCond)
         textEncodings = cached.tensors
       } else {
+        if !textCacheEligible {
+          print(
+            "[TEXT-CACHE] bypass: image/control/audio/injected inputs present "
+              + "(img=\(image == nil ? 0 : 1) shuffle=\(shuffles.count) audio=\(audio == nil ? 0 : 1) "
+              + "depth=\(depth == nil ? 0 : 1) custom=\(custom == nil ? 0 : 1) hints=\(hints.count) "
+              + "poses=\(poses.count) ccr=\(colorCalibrationReference == nil ? 0 : 1) "
+              + "mask=\(colorCalibrationMask == nil ? 0 : 1) inj=\(injectedEmbeddings.count)/\(injectedTextEmbeddings.count)); "
+              + "text-only key cannot reuse image conditioning"
+          )
+        }
         let encoded = modelPreloader.consumeTextModels(
           textEncoder.encode(
             tokenLengthUncond: &tokenLengthUncond, tokenLengthCond: &tokenLengthCond,
@@ -4417,9 +4720,11 @@ extension LocalImageGenerator {
             injectedTextEmbeddings: injectedTextEmbeddings, modifier: modifier,
             textModels: modelPreloader.retrieveTextModels(textEncoder: textEncoder)),
           textEncoder: textEncoder)
-        TextConditioningCache.shared.arm(
-          textEncodingCacheKey, tensors: encoded, tokenLengthUncond: tokenLengthUncond,
-          tokenLengthCond: tokenLengthCond)
+        if textCacheEligible {
+          TextConditioningCache.shared.arm(
+            textEncodingCacheKey, tensors: encoded, tokenLengthUncond: tokenLengthUncond,
+            tokenLengthCond: tokenLengthCond)
+        }
         textEncodings = encoded
       }
       var c: [DynamicGraph.Tensor<FloatType>]
@@ -4455,7 +4760,7 @@ extension LocalImageGenerator {
       var firstPassImage: DynamicGraph.Tensor<FloatType>? = nil
       if modifier == .inpainting || modifier == .editing || modifier == .double
         || modifier == .depth || modifier == .canny || modifier == .kontext
-        || modifier == .kontextKv
+        || modifier == .kontextKv || modifier == .fl2va || modifier == .ref2va
         || modifier == .qwenimageEditPlus || modifier == .qwenimageEdit2511
         || modifier == .qwenimageLayered || canInjectControls
         || canInjectT2IAdapters || !injectIPAdapterLengths.isEmpty
@@ -4488,6 +4793,9 @@ extension LocalImageGenerator {
         deviceProperties: DeviceCapability.deviceProperties)
       var batchSize = (batchSize, 0)
       switch modelVersion {
+      case .minimaxH3:
+        let frames = Int(configuration.numFrames)
+        batchSize = (frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2, 0)
       case .svdI2v:
         batchSize = (Int(configuration.numFrames), 0)
       case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .wan22_5b:
@@ -4510,8 +4818,10 @@ extension LocalImageGenerator {
           hasCustom: custom != nil)
       case .auraflow, .flux1, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .hiDreamI1, .hiDreamO1, .qwenImage,
-        .qwenImage2_1, .cosmos2_5_2b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2:
+        .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
+        .flux2_9b, .flux2_4b, .flux3_5b,
+        .mossImage, .minimaxH3Image,
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         break
       }
       if modifier == .inpainting || modifier == .editing || modifier == .double {
@@ -4611,7 +4921,8 @@ extension LocalImageGenerator {
       }
       var firstPassImageCond = encodeImageCond(
         startHeight: firstPassStartHeight, startWidth: firstPassStartWidth, graph: graph,
-        image: firstPassImage, depth: firstPassDepthImage, custom: firstPassCustomImage,
+        image: firstPassImage, depth: firstPassDepthImage,
+        custom: firstPassCustomImage,
         shuffles: shuffles, modifier: modifier, version: modelVersion, firstStage: firstStage,
         usesFlashAttention: isMFAEnabled)
       if modelVersion == .longcatVideoAvatar1_5,
@@ -4639,11 +4950,12 @@ extension LocalImageGenerator {
           ].copied())
         firstPassImageCond.1[0] = Functional.concat(axis: 0, refLatent, continuationLatents)
       }
-      if !audioConditioning.isEmpty {
-        firstPassImageCond.1 += audioConditioning.map {
-          graph.variable($0.toGPU(0))
-        }
-      }
+      guard
+        let encodedAudioCond = encodeAudioCond(
+          audio, graph: graph, model: file, videoFrames: Int(configuration.numFrames),
+          framesPerSecond: max(Int(ModelZoo.framesPerSecondForModel(file).rounded()), 1),
+          cancellation: cancellation)
+      else { return (nil, nil, 1) }
 
       let injectedControls = generateInjectedControls(
         graph: graph, batchSize: batchSize.0, startHeight: firstPassStartHeight,
@@ -4670,6 +4982,7 @@ extension LocalImageGenerator {
                 tokenLengthCond: tokenLengthCond), sample: nil,
               conditionImage: maskedImage ?? firstPassImageCond.0,
               referenceImages: firstPassImageCond.1,
+              referenceAudios: encodedAudioCond,
               mask: mask, negMask: nil, conditioning: c, tokenLengthUncond: tokenLengthUncond,
               tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
               injectedControls: injectedControls, textGuidanceScale: textGuidanceScale,
@@ -4718,6 +5031,7 @@ extension LocalImageGenerator {
 
       if DeviceCapability.isLowPerformance {
         graph.garbageCollect()
+        DynamicGraph.vacuum()
       }
       if modelVersion == .v2 || modelVersion == .sdxlBase || modelVersion == .sdxlRefiner
         || modelVersion == .ssd1b || modelVersion == .wurstchenStageC
@@ -4737,10 +5051,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       let startWidth: Int
@@ -4752,11 +5071,20 @@ extension LocalImageGenerator {
         startHeight = Int(configuration.startHeight) * 16
         startScaleFactor = 8
         audioHeight = 0
-      } else if modelVersion == .wan22_5b {
+      } else if modelVersion == .wan22_5b || modelVersion == .minimaxH3Image {
         startWidth = Int(configuration.startWidth) * 4
         startHeight = Int(configuration.startHeight) * 4
         startScaleFactor = 16
         audioHeight = 0
+      } else if modelVersion == .minimaxH3 {
+        startWidth = Int(configuration.startWidth) * 4
+        startHeight = Int(configuration.startHeight) * 4
+        startScaleFactor = 16
+        let frames = Int(configuration.numFrames)
+        let latentFrames =
+          frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2
+        audioHeight = MiniMaxH3AudioHeight(
+          videoLatentFrames: latentFrames, latentWidth: startWidth)
       } else if modelVersion == .ltx2 || modelVersion == .ltx2_3 {
         startWidth = Int(configuration.startWidth) * 2
         startHeight = Int(configuration.startHeight) * 2
@@ -4833,6 +5161,7 @@ extension LocalImageGenerator {
         if ImageGeneratorUtils.isVideoModel(modelVersion) {
           batchSize = Int(configuration.numFrames)
         }
+        // 图已执行完毕（rawValue 有真实数据），此刻才能把 conditioning 安全拷到 CPU。
         TextConditioningCache.shared.flushPending()
         let audio = firstStageResult.1?.rawValue.toCPU()
         guard batchSize > 1 else {
@@ -4963,17 +5292,12 @@ extension LocalImageGenerator {
           .bilinear, widthScale: Float(startHeight * startScaleFactor) / Float(customHeight),
           heightScale: Float(startWidth * startScaleFactor) / Float(customWidth))($0)
       }
-      var secondPassImageCond = encodeImageCond(
+      let secondPassImageCond = encodeImageCond(
         startHeight: startHeight, startWidth: startWidth, graph: graph,
         image: image, depth: secondPassDepthImage, custom: secondPassCustomImage,
         shuffles: shuffles,
         modifier: modifier, version: modelVersion, firstStage: firstStage,
         usesFlashAttention: isMFAEnabled)
-      if !audioConditioning.isEmpty {
-        secondPassImageCond.1 += audioConditioning.map {
-          graph.variable($0.toGPU(0))
-        }
-      }
       let (
         canInjectControls, canInjectT2IAdapters, canInjectAttentionKVs, _, injectIPAdapterLengths,
         canInjectedControls
@@ -5017,12 +5341,17 @@ extension LocalImageGenerator {
       let secondPassSampler = LocalImageGenerator.sampler(
         from: configuration.sampler, isCfgEnabled: isCfgEnabled,
         filePath: secondPassModelFilePath, modifier: modifier,
-        version: secondPassModelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+        version: secondPassModelVersion,
+        audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift),
+        qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
         distilledGuidanceLayers: distilledGuidanceLayers,
         activationQkScaling: activationQkScaling,
         activationProjScaling: activationProjScaling,
         activationFfnProjUpScaling: activationFfnProjUpScaling,
         activationFfnScaling: activationFfnScaling, usesFlashAttention: usesFlashAttention,
+        usesSolAttention: configuration.usesSolAttention,
+        solAttentionStart: Int(configuration.solAttentionStart),
+        solAttentionTau: configuration.solAttentionTau,
         objective: modelObjective,
         upcastAttention: modelUpcastAttention,
         externalOnDemand: externalOnDemand,
@@ -5055,15 +5384,18 @@ extension LocalImageGenerator {
         )
         let channels: Int
         switch modelVersion {
+        case .minimaxH3, .minimaxH3Image:
+          channels = 24
         case .qwenImage2_1:
           channels = 64
         case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-          .hiDreamI1, .qwenImage, .cosmos2_5_2b, .zImage, .seedvr2_3b, .seedvr2_7b, .krea2,
+          .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .seedvr2_3b,
+          .seedvr2_7b, .krea2,
           .longcatVideoAvatar1_5:
           channels = 16
         case .hiDreamO1:
           channels = 3 * 32 * 32
-        case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
+        case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ideogram4:
           channels = 32
         case .wan22_5b:
           channels = 48
@@ -5074,8 +5406,11 @@ extension LocalImageGenerator {
           channels = 4
         }
         if audioHeight > 0 {
-          let audioFrames = Int(configuration.numFrames)
           let shape = x.shape
+          // Retain the packed audio prefix; its padding capacity changes with resolution.
+          let audioFrames = min(
+            shape[0] * firstPassStartWidth * firstPassAudioHeight,
+            shape[0] * startWidth * audioHeight)
           var audioLatents = graph.variable(
             .GPU(0), .HWC(1, shape[0] * startWidth * audioHeight, shape[3]), of: FloatType.self)
           audioLatents.full(0)
@@ -5098,7 +5433,10 @@ extension LocalImageGenerator {
           at: initTimestep.startStep, sampling: sampling)
         let noiseScaleFactor = secondPassSampler.noiseScaleFactor(
           at: initTimestep.startStep, sampling: sampling)
-        xEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+        xEnc = sampleAdd(
+          sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+          version: modelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
         secondPassTextGuidance = textGuidanceScale
         secondPassSampling = sampling
       }
@@ -5121,10 +5459,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       guard
@@ -5136,7 +5479,8 @@ extension LocalImageGenerator {
                 sampler: secondPassSampler, scale: imageScale, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond),
               sample: nil, conditionImage: maskedImage ?? secondPassImageCond.0,
-              referenceImages: secondPassImageCond.1, mask: mask,
+              referenceImages: secondPassImageCond.1,
+              referenceAudios: encodedAudioCond, mask: mask,
               negMask: nil, conditioning: c, tokenLengthUncond: tokenLengthUncond,
               tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
               injectedControls: secondPassInjectedControls,
@@ -5188,10 +5532,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       var secondPassResult = modelPreloader.consumeFirstStageDecode(
@@ -5285,12 +5634,20 @@ extension LocalImageGenerator {
         modelPreloader.endMFAGuard()
       }
     }
+    let rawModelName = configuration.model ?? ""
+    let normalizedModelName =
+      rawModelName.hasSuffix(".ckpt") ? rawModelName : rawModelName + ".ckpt"
     let file =
-      (configuration.model.flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      (configuration.model.flatMap { raw in
+        let candidates = [raw, normalizedModelName]
+        return candidates.first { ModelZoo.isModelDownloaded($0) }
       }) ?? ModelZoo.defaultSpecification.file
+    print("[R21-DIAG] LIG model raw='\(rawModelName)' resolvedFile='\(file)' usedDefaultFallback=\(file == ModelZoo.defaultSpecification.file)")
     let modifier = ImageGeneratorUtils.modifierForModel(
       file, LoRAs: configuration.loras.compactMap(\.file))
+    let shuffles =
+      modifier == .fl2va
+      ? Array(shuffles.filter { $0.1 > 0 }.prefix(1)) : shuffles.filter { $0.1 > 0 }
     let colorCalibrationReference = image
     let modelVersion = ModelZoo.versionForModel(file)
     // SeedVR2 as the primary (master) model runs as an imaging-to-image (modifier == .inpainting)
@@ -5380,23 +5737,11 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
-        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
-        }
         let loraVersion = LoRAZoo.versionForModel(file)
-        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
-        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
-        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          LoRAZoo.specificationForModel(file) == nil
-            || modelVersion == loraVersion || refinerVersion == loraVersion
+          modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else {
-          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
-          }
-          return nil
-        }
+        else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -5405,8 +5750,7 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
-          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -5439,10 +5783,15 @@ extension LocalImageGenerator {
       if !DeviceCapability.isMFAAttentionFaster {
         DynamicGraph.flags.insert(.disableMFAAttention)
       }
-      if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+      switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+      case .disabled:
         DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-      } else {
+      case .appleNeuralEngineOnly:
         DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+      case .appleNeuralEngineAndGPU:
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
       }
     }
     var hasHints = Set(hints.keys)
@@ -5527,8 +5876,6 @@ extension LocalImageGenerator {
       scale: DeviceCapability.Scale(
         widthScale: configuration.startWidth, heightScale: configuration.startHeight),
       variant: .control, injectedControls: canInjectedControls, suffix: "ctrl")
-    ResidencyPolicy.preparePipeline(
-      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     let textEncoderExternalOnDemand = modelPreloader.externalOnDemand(
       version: modelVersion,
       scale: DeviceCapability.Scale(
@@ -5569,13 +5916,17 @@ extension LocalImageGenerator {
     let sampler = LocalImageGenerator.sampler(
       from: configuration.sampler, isCfgEnabled: isCfgEnabled,
       filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
-      version: modelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+      version: modelVersion,
+      audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift), qkNorm: qkNorm,
+      dualAttentionLayers: dualAttentionLayers,
       distilledGuidanceLayers: distilledGuidanceLayers,
       activationQkScaling: activationQkScaling,
       activationProjScaling: activationProjScaling,
       activationFfnProjUpScaling: activationFfnProjUpScaling,
       activationFfnScaling: activationFfnScaling,
-      usesFlashAttention: usesFlashAttention,
+      usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
+      solAttentionStart: Int(configuration.solAttentionStart),
+      solAttentionTau: configuration.solAttentionTau,
       objective: modelObjective,
       upcastAttention: modelUpcastAttention,
       externalOnDemand: externalOnDemand, injectControls: canInjectControls,
@@ -5604,7 +5955,7 @@ extension LocalImageGenerator {
     }
     let batchSize =
       ImageGeneratorUtils.isVideoModel(modelVersion) || modelVersion == .seedvr2_3b
-        || modelVersion == .seedvr2_7b
+        || modelVersion == .seedvr2_7b || modelVersion == .minimaxH3Image
       ? 1 : Int(configuration.batchSize)
     precondition(batchSize > 0)
     precondition(strength >= 0 && strength <= 1)
@@ -5628,6 +5979,14 @@ extension LocalImageGenerator {
       audioHeight = 0
     } else {
       switch modelVersion {
+      case .minimaxH3:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        let frames = Int(configuration.numFrames)
+        let latentFrames = frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2
+        audioHeight = MiniMaxH3AudioHeight(videoLatentFrames: latentFrames, latentWidth: startWidth)
       case .hiDreamO1:
         channels = 3 * 32 * 32
         startScaleFactor = 32
@@ -5640,15 +5999,22 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 16 / imageScaleFactor
         startHeight = image.shape[1] / 16 / imageScaleFactor
         audioHeight = 0
+      case .minimaxH3Image:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        audioHeight = 0
       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .zImage, .seedvr2_3b, .seedvr2_7b, .krea2,
+        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .seedvr2_3b,
+        .seedvr2_7b, .krea2,
         .longcatVideoAvatar1_5:
         channels = 16
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ideogram4:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -5801,7 +6167,7 @@ extension LocalImageGenerator {
       }
       let textImages: [DynamicGraph.Tensor<FloatType>]
       if modifier == .kontext || modifier == .kontextKv || modifier == .qwenimageEditPlus
-        || modifier == .qwenimageEdit2511
+        || modifier == .qwenimageEdit2511 || modifier == .fl2va || modifier == .ref2va
       {
         textImages = [image] + shuffles.map { graph.variable($0.0) }
       } else {
@@ -5893,6 +6259,9 @@ extension LocalImageGenerator {
       }
       var batchSize = (batchSize, 0)
       switch modelVersion {
+      case .minimaxH3:
+        let frames = Int(configuration.numFrames)
+        batchSize = (frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2, 0)
       case .svdI2v:
         batchSize = (Int(configuration.numFrames), 0)
       case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
@@ -5907,8 +6276,10 @@ extension LocalImageGenerator {
           hasCustom: custom != nil)
       case .auraflow, .flux1, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .hiDreamI1, .hiDreamO1, .qwenImage,
-        .qwenImage2_1, .cosmos2_5_2b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2:
+        .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
+        .flux2_9b, .flux2_4b, .flux3_5b,
+        .mossImage, .minimaxH3Image,
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         break
       }
       let imageSize: Int
@@ -6031,14 +6402,18 @@ extension LocalImageGenerator {
           at: initTimestep.startStep, sampling: sampling)
         let noiseScaleFactor = sampler.noiseScaleFactor(
           at: initTimestep.startStep, sampling: sampling)
-        let zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+        let zEnc = sampleAdd(
+          sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+          version: modelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
         x_T = zEnc
       } else {
         x_T = noise
       }
       let imageCond = encodeImageCond(
         startHeight: startHeight, startWidth: startWidth, graph: graph,
-        image: firstPassImage, depth: depthImage, custom: customImage, shuffles: shuffles,
+        image: firstPassImage, depth: depthImage, custom: customImage,
+        shuffles: shuffles,
         modifier: modifier,
         version: modelVersion, firstStage: firstStage, usesFlashAttention: isMFAEnabled)
       guard
@@ -6050,6 +6425,7 @@ extension LocalImageGenerator {
                 sampler: sampler, scale: imageScale, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond), sample: nil,
               conditionImage: maskedImage ?? imageCond.0, referenceImages: imageCond.1,
+              referenceAudios: [],
               mask: mask, negMask: nil, conditioning: c, tokenLengthUncond: tokenLengthUncond,
               tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
               injectedControls: injectedControls, textGuidanceScale: textGuidanceScale,
@@ -6131,12 +6507,17 @@ extension LocalImageGenerator {
         let secondPassSampler = LocalImageGenerator.sampler(
           from: configuration.sampler, isCfgEnabled: isCfgEnabled,
           filePath: secondPassModelFilePath, modifier: modifier,
-          version: secondPassModelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+          version: secondPassModelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift),
+          qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling, usesFlashAttention: usesFlashAttention,
+          usesSolAttention: configuration.usesSolAttention,
+          solAttentionStart: Int(configuration.solAttentionStart),
+          solAttentionTau: configuration.solAttentionTau,
           objective: modelObjective,
           upcastAttention: modelUpcastAttention,
           externalOnDemand: externalOnDemand,
@@ -6165,7 +6546,10 @@ extension LocalImageGenerator {
             at: initTimestep.startStep, sampling: secondPassSampling)
           let noiseScaleFactor = sampler.noiseScaleFactor(
             at: initTimestep.startStep, sampling: secondPassSampling)
-          let zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+          let zEnc = sampleAdd(
+            sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+            version: modelVersion,
+            audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
           x_T = zEnc
         } else {
           x_T = noise
@@ -6179,7 +6563,8 @@ extension LocalImageGenerator {
                   sampler: secondPassSampler, scale: imageScale,
                   tokenLengthUncond: tokenLengthUncond,
                   tokenLengthCond: tokenLengthCond),
-                sample: nil, conditionImage: maskedImage, referenceImages: [], mask: mask,
+                sample: nil, conditionImage: maskedImage, referenceImages: [], referenceAudios: [],
+                mask: mask,
                 negMask: nil, conditioning: c, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
                 injectedControls: [],  // TODO: Support injectedControls for this.
@@ -6218,6 +6603,7 @@ extension LocalImageGenerator {
         x, modifier: modifier, version: modelVersion, imageCond: imageCond)
       if DeviceCapability.isLowPerformance {
         graph.garbageCollect()
+        DynamicGraph.vacuum()
       }
       if modelVersion == .v2 || modelVersion == .sdxlBase || modelVersion == .sdxlRefiner
         || modelVersion == .ssd1b
@@ -6237,10 +6623,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       var firstStageResult = modelPreloader.consumeFirstStageDecode(
@@ -6443,8 +6834,7 @@ extension LocalImageGenerator {
       guard let file = lora.file else { continue }
       let loraVersion = LoRAZoo.versionForModel(file)
       guard LoRAZoo.isModelDownloaded(file),
-        LoRAZoo.specificationForModel(file) == nil
-          || modelVersion == loraVersion || refinerVersion == loraVersion
+        modelVersion == loraVersion || refinerVersion == loraVersion
           || (modelVersion == .kandinsky21 && loraVersion == .v1)
       else { continue }
       if let alternativeDecoder = LoRAZoo.alternativeDecoderForModel(file) {
@@ -6511,8 +6901,7 @@ extension LocalImageGenerator {
       guard let file = lora.file else { continue }
       let loraVersion = LoRAZoo.versionForModel(file)
       guard LoRAZoo.isModelDownloaded(file),
-        LoRAZoo.specificationForModel(file) == nil
-          || modelVersion == loraVersion || refinerVersion == loraVersion
+        modelVersion == loraVersion || refinerVersion == loraVersion
           || (modelVersion == .kandinsky21 && loraVersion == .v1)
       else { continue }
       if let alternativeDecoder = LoRAZoo.alternativeDecoderForModel(file) {
@@ -6526,7 +6915,9 @@ extension LocalImageGenerator {
       startWidth = image.shape[2] / 4 / scaleFactor
       startHeight = image.shape[1] / 4 / scaleFactor
       latentsZoomFactor = 4
-    } else if modelVersion == .wan22_5b {
+    } else if modelVersion == .wan22_5b || modelVersion == .minimaxH3
+      || modelVersion == .minimaxH3Image
+    {
       startWidth = image.shape[2] / 16 / scaleFactor
       startHeight = image.shape[1] / 16 / scaleFactor
       latentsZoomFactor = 16
@@ -6831,12 +7222,20 @@ extension LocalImageGenerator {
         modelPreloader.endMFAGuard()
       }
     }
+    let rawModelName = configuration.model ?? ""
+    let normalizedModelName =
+      rawModelName.hasSuffix(".ckpt") ? rawModelName : rawModelName + ".ckpt"
     let file =
-      (configuration.model.flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      (configuration.model.flatMap { raw in
+        let candidates = [raw, normalizedModelName]
+        return candidates.first { ModelZoo.isModelDownloaded($0) }
       }) ?? ModelZoo.defaultSpecification.file
+    print("[R21-DIAG] LIG model raw='\(rawModelName)' resolvedFile='\(file)' usedDefaultFallback=\(file == ModelZoo.defaultSpecification.file)")
     let modifier = ImageGeneratorUtils.modifierForModel(
       file, LoRAs: configuration.loras.compactMap(\.file))
+    let shuffles =
+      modifier == .fl2va
+      ? Array(shuffles.filter { $0.1 > 0 }.prefix(1)) : shuffles.filter { $0.1 > 0 }
     let modelVersion = ModelZoo.versionForModel(file)
     let (
       qkNorm, dualAttentionLayers, distilledGuidanceLayers, activationQkScaling,
@@ -6910,23 +7309,11 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
-        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
-        }
         let loraVersion = LoRAZoo.versionForModel(file)
-        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
-        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
-        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          LoRAZoo.specificationForModel(file) == nil
-            || modelVersion == loraVersion || refinerVersion == loraVersion
+          modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else {
-          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
-          }
-          return nil
-        }
+        else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -6935,8 +7322,7 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
-          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -6969,10 +7355,15 @@ extension LocalImageGenerator {
       if !DeviceCapability.isMFAAttentionFaster {
         DynamicGraph.flags.insert(.disableMFAAttention)
       }
-      if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+      switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+      case .disabled:
         DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-      } else {
+      case .appleNeuralEngineOnly:
         DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+      case .appleNeuralEngineAndGPU:
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
       }
     }
     var hasHints = Set(hints.keys)
@@ -6998,7 +7389,7 @@ extension LocalImageGenerator {
     }
     let batchSize =
       ImageGeneratorUtils.isVideoModel(modelVersion) || modelVersion == .seedvr2_3b
-        || modelVersion == .seedvr2_7b
+        || modelVersion == .seedvr2_7b || modelVersion == .minimaxH3Image
       ? 1 : Int(configuration.batchSize)
     precondition(batchSize > 0)
     let textGuidanceScale = configuration.guidanceScale
@@ -7045,6 +7436,14 @@ extension LocalImageGenerator {
       audioHeight = 0
     } else {
       switch modelVersion {
+      case .minimaxH3:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        let frames = Int(configuration.numFrames)
+        let latentFrames = frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2
+        audioHeight = MiniMaxH3AudioHeight(videoLatentFrames: latentFrames, latentWidth: startWidth)
       case .hiDreamO1:
         channels = 3 * 32 * 32
         startScaleFactor = 32
@@ -7057,15 +7456,22 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 16 / imageScaleFactor
         startHeight = image.shape[1] / 16 / imageScaleFactor
         audioHeight = 0
+      case .minimaxH3Image:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        audioHeight = 0
       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .zImage, .seedvr2_3b, .seedvr2_7b, .krea2,
+        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .seedvr2_3b,
+        .seedvr2_7b, .krea2,
         .longcatVideoAvatar1_5:
         channels = 16
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ideogram4:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -7133,8 +7539,6 @@ extension LocalImageGenerator {
       scale: DeviceCapability.Scale(
         widthScale: configuration.startWidth, heightScale: configuration.startHeight),
       variant: .control, injectedControls: canInjectedControls, suffix: "ctrl")
-    ResidencyPolicy.preparePipeline(
-      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     let textEncoderExternalOnDemand = modelPreloader.externalOnDemand(
       version: modelVersion,
       scale: DeviceCapability.Scale(
@@ -7175,13 +7579,17 @@ extension LocalImageGenerator {
     let sampler = LocalImageGenerator.sampler(
       from: configuration.sampler, isCfgEnabled: isCfgEnabled,
       filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
-      version: modelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+      version: modelVersion,
+      audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift), qkNorm: qkNorm,
+      dualAttentionLayers: dualAttentionLayers,
       distilledGuidanceLayers: distilledGuidanceLayers,
       activationQkScaling: activationQkScaling,
       activationProjScaling: activationProjScaling,
       activationFfnProjUpScaling: activationFfnProjUpScaling,
       activationFfnScaling: activationFfnScaling,
-      usesFlashAttention: usesFlashAttention,
+      usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
+      solAttentionStart: Int(configuration.solAttentionStart),
+      solAttentionTau: configuration.solAttentionTau,
       objective: modelObjective,
       upcastAttention: modelUpcastAttention,
       externalOnDemand: externalOnDemand, injectControls: canInjectControls,
@@ -7281,7 +7689,7 @@ extension LocalImageGenerator {
         graph.variable(image), scaleFactor: imageScaleFactor)
       let textImages: [DynamicGraph.Tensor<FloatType>]
       if modifier == .kontext || modifier == .kontextKv || modifier == .qwenimageEditPlus
-        || modifier == .qwenimageEdit2511
+        || modifier == .qwenimageEdit2511 || modifier == .fl2va || modifier == .ref2va
       {
         textImages = [image] + shuffles.map { graph.variable($0.0) }
       } else {
@@ -7349,6 +7757,9 @@ extension LocalImageGenerator {
       }
       var batchSize = (batchSize, 0)
       switch modelVersion {
+      case .minimaxH3:
+        let frames = Int(configuration.numFrames)
+        batchSize = (frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2, 0)
       case .svdI2v:
         batchSize = (Int(configuration.numFrames), 0)
       case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
@@ -7363,8 +7774,10 @@ extension LocalImageGenerator {
           hasCustom: custom != nil)
       case .auraflow, .flux1, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .hiDreamI1, .hiDreamO1, .qwenImage,
-        .qwenImage2_1, .cosmos2_5_2b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2:
+        .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
+        .flux2_9b, .flux2_4b, .flux3_5b,
+        .mossImage, .minimaxH3Image,
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         break
       }
       let imageSize: Int
@@ -7477,7 +7890,10 @@ extension LocalImageGenerator {
           at: initTimestep.startStep, sampling: sampling)
         let noiseScaleFactor = sampler.noiseScaleFactor(
           at: initTimestep.startStep, sampling: sampling)
-        let zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+        let zEnc = sampleAdd(
+          sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+          version: modelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
         x_T = zEnc
       } else {
         x_T = noise
@@ -7498,7 +7914,8 @@ extension LocalImageGenerator {
       }
       let imageCond = encodeImageCond(
         startHeight: startHeight, startWidth: startWidth, graph: graph,
-        image: firstPassImage, depth: depthImage, custom: customImage, shuffles: shuffles,
+        image: firstPassImage, depth: depthImage, custom: customImage,
+        shuffles: shuffles,
         modifier: modifier,
         version: modelVersion, firstStage: firstStage, usesFlashAttention: isMFAEnabled)
       var initMaskMaybe: DynamicGraph.Tensor<FloatType>? = initMask
@@ -7522,6 +7939,7 @@ extension LocalImageGenerator {
                 sampler: sampler, scale: imageScale, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond), sample: sample,
               conditionImage: maskedImage ?? imageCond.0, referenceImages: imageCond.1,
+              referenceAudios: [],
               mask: initMaskMaybe,
               negMask: initNegMaskMaybe,
               conditioning: c, tokenLengthUncond: tokenLengthUncond,
@@ -7583,12 +8001,17 @@ extension LocalImageGenerator {
         let secondPassSampler = LocalImageGenerator.sampler(
           from: configuration.sampler, isCfgEnabled: isCfgEnabled,
           filePath: secondPassModelFilePath, modifier: modifier,
-          version: secondPassModelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+          version: secondPassModelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift),
+          qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling, usesFlashAttention: usesFlashAttention,
+          usesSolAttention: configuration.usesSolAttention,
+          solAttentionStart: Int(configuration.solAttentionStart),
+          solAttentionTau: configuration.solAttentionTau,
           objective: modelObjective,
           upcastAttention: modelUpcastAttention,
           externalOnDemand: externalOnDemand,
@@ -7627,7 +8050,10 @@ extension LocalImageGenerator {
             at: initTimestep.startStep, sampling: secondPassSampling)
           let noiseScaleFactor = sampler.noiseScaleFactor(
             at: initTimestep.startStep, sampling: secondPassSampling)
-          let zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+          let zEnc = sampleAdd(
+            sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+            version: modelVersion,
+            audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
           x_T = zEnc
         } else {
           x_T = noise
@@ -7641,7 +8067,8 @@ extension LocalImageGenerator {
                   sampler: secondPassSampler, scale: imageScale,
                   tokenLengthUncond: tokenLengthUncond,
                   tokenLengthCond: tokenLengthCond),
-                sample: sample, conditionImage: nil, referenceImages: [], mask: initMask,
+                sample: sample, conditionImage: nil, referenceImages: [], referenceAudios: [],
+                mask: initMask,
                 negMask: initNegMask, conditioning: c, tokenLengthUncond: tokenLengthUncond,
                 tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
                 injectedControls: [],  // TODO: Support injectedControls for this.
@@ -7680,6 +8107,7 @@ extension LocalImageGenerator {
         x, modifier: modifier, version: modelVersion, imageCond: imageCond)
       if DeviceCapability.isLowPerformance {
         graph.garbageCollect()
+        DynamicGraph.vacuum()
       }
       if modelVersion == .v2 || modelVersion == .sdxlBase || modelVersion == .sdxlRefiner
         || modelVersion == .ssd1b
@@ -7699,10 +8127,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       let firstStageResult = modelPreloader.consumeFirstStageDecode(
@@ -7760,12 +8193,20 @@ extension LocalImageGenerator {
         modelPreloader.endMFAGuard()
       }
     }
+    let rawModelName = configuration.model ?? ""
+    let normalizedModelName =
+      rawModelName.hasSuffix(".ckpt") ? rawModelName : rawModelName + ".ckpt"
     let file =
-      (configuration.model.flatMap {
-        ModelZoo.isModelDownloaded($0) ? $0 : nil
+      (configuration.model.flatMap { raw in
+        let candidates = [raw, normalizedModelName]
+        return candidates.first { ModelZoo.isModelDownloaded($0) }
       }) ?? ModelZoo.defaultSpecification.file
+    print("[R21-DIAG] LIG model raw='\(rawModelName)' resolvedFile='\(file)' usedDefaultFallback=\(file == ModelZoo.defaultSpecification.file)")
     let modifier = ImageGeneratorUtils.modifierForModel(
       file, LoRAs: configuration.loras.compactMap(\.file))
+    let shuffles =
+      modifier == .fl2va
+      ? Array(shuffles.filter { $0.1 > 0 }.prefix(1)) : shuffles.filter { $0.1 > 0 }
     let modelVersion = ModelZoo.versionForModel(file)
     let (
       qkNorm, dualAttentionLayers, distilledGuidanceLayers, activationQkScaling,
@@ -7839,23 +8280,11 @@ extension LocalImageGenerator {
         ] : [])
       + configuration.loras.compactMap {
         guard let file = $0.file else { return nil }
-        if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-          fputs("[LORA-DBG] try file=\(file) hasSpec=\(LoRAZoo.specificationForModel(file) != nil) ver=\(LoRAZoo.versionForModel(file)) model=\(modelVersion) downloaded=\(LoRAZoo.isModelDownloaded(file))\n", stderr)
-        }
         let loraVersion = LoRAZoo.versionForModel(file)
-        // A LoRA that ships without a zoo entry (custom / server-side file) has versionForModel
-        // fall back to .v1, which then fails the compatibility check and the adapter is dropped
-        // silently. Accept it when there is no specification to contradict the model.
         guard LoRAZoo.isModelDownloaded(file),
-          LoRAZoo.specificationForModel(file) == nil
-            || modelVersion == loraVersion || refinerVersion == loraVersion
+          modelVersion == loraVersion || refinerVersion == loraVersion
             || (modelVersion == .kandinsky21 && loraVersion == .v1)
-        else {
-          if ProcessInfo.processInfo.environment["DT_LORA_DEBUG"] == "1" {
-            fputs("[LORA-DBG] REJECT file=\(file) ver=\(loraVersion) model=\(modelVersion)\n", stderr)
-          }
-          return nil
-        }
+        else { return nil }
         if LoRAZoo.isConsistencyModelForModel(file) {
           isCfgEnabled = false
         }
@@ -7864,8 +8293,7 @@ extension LocalImageGenerator {
           alternativeDecoderVersion = alternativeDecoder.1
         }
         return LoRAConfiguration(
-          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight,
-          version: LoRAZoo.specificationForModel(file) == nil ? modelVersion : loraVersion,
+          file: LoRAZoo.filePathForModelDownloaded(file), weight: $0.weight, version: loraVersion,
           isLoHa: LoRAZoo.isLoHaForModel(file), modifier: LoRAZoo.modifierForModel(file),
           mode: refinerVersion == nil ? .all : .init(from: $0.mode))
       }
@@ -7898,10 +8326,15 @@ extension LocalImageGenerator {
       if !DeviceCapability.isMFAAttentionFaster {
         DynamicGraph.flags.insert(.disableMFAAttention)
       }
-      if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+      switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+      case .disabled:
         DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-      } else {
+      case .appleNeuralEngineOnly:
         DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+      case .appleNeuralEngineAndGPU:
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+        DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
       }
     }
     var hasHints = Set(hints.keys)
@@ -7927,7 +8360,7 @@ extension LocalImageGenerator {
     }
     let batchSize =
       ImageGeneratorUtils.isVideoModel(modelVersion) || modelVersion == .seedvr2_3b
-        || modelVersion == .seedvr2_7b
+        || modelVersion == .seedvr2_7b || modelVersion == .minimaxH3Image
       ? 1 : Int(configuration.batchSize)
     precondition(batchSize > 0)
     let textGuidanceScale = configuration.guidanceScale
@@ -7974,6 +8407,14 @@ extension LocalImageGenerator {
       audioHeight = 0
     } else {
       switch modelVersion {
+      case .minimaxH3:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        let frames = Int(configuration.numFrames)
+        let latentFrames = frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2
+        audioHeight = MiniMaxH3AudioHeight(videoLatentFrames: latentFrames, latentWidth: startWidth)
       case .hiDreamO1:
         channels = 3 * 32 * 32
         startScaleFactor = 32
@@ -7986,15 +8427,22 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 16 / imageScaleFactor
         startHeight = image.shape[1] / 16 / imageScaleFactor
         audioHeight = 0
+      case .minimaxH3Image:
+        channels = 24
+        startScaleFactor = 16
+        startWidth = image.shape[2] / 16 / imageScaleFactor
+        startHeight = image.shape[1] / 16 / imageScaleFactor
+        audioHeight = 0
       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .zImage, .seedvr2_3b, .seedvr2_7b, .krea2,
+        .hiDreamI1, .qwenImage, .cosmos2_5_2_9b, .cosmos2_5_2b, .zImage, .seedvr2_3b,
+        .seedvr2_7b, .krea2,
         .longcatVideoAvatar1_5:
         channels = 16
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
         startHeight = image.shape[1] / 8 / imageScaleFactor
         audioHeight = 0
-      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .ideogram4:
+      case .ernieImage, .flux2, .flux2_9b, .flux2_4b, .flux3_5b, .mossImage, .ideogram4:
         channels = 32
         startScaleFactor = 8
         startWidth = image.shape[2] / 8 / imageScaleFactor
@@ -8062,8 +8510,6 @@ extension LocalImageGenerator {
       scale: DeviceCapability.Scale(
         widthScale: configuration.startWidth, heightScale: configuration.startHeight),
       variant: .control, injectedControls: canInjectedControls, suffix: "ctrl")
-    ResidencyPolicy.preparePipeline(
-      generatorFilePaths: [ModelZoo.filePathForModelDownloaded(file)])
     let textEncoderExternalOnDemand = modelPreloader.externalOnDemand(
       version: modelVersion,
       scale: DeviceCapability.Scale(
@@ -8104,13 +8550,17 @@ extension LocalImageGenerator {
     let sampler = LocalImageGenerator.sampler(
       from: configuration.sampler, isCfgEnabled: isCfgEnabled,
       filePath: ModelZoo.filePathForModelDownloaded(file), modifier: modifier,
-      version: modelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+      version: modelVersion,
+      audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift), qkNorm: qkNorm,
+      dualAttentionLayers: dualAttentionLayers,
       distilledGuidanceLayers: distilledGuidanceLayers,
       activationQkScaling: activationQkScaling,
       activationProjScaling: activationProjScaling,
       activationFfnProjUpScaling: activationFfnProjUpScaling,
       activationFfnScaling: activationFfnScaling,
-      usesFlashAttention: usesFlashAttention,
+      usesFlashAttention: usesFlashAttention, usesSolAttention: configuration.usesSolAttention,
+      solAttentionStart: Int(configuration.solAttentionStart),
+      solAttentionTau: configuration.solAttentionTau,
       objective: modelObjective,
       upcastAttention: modelUpcastAttention,
       externalOnDemand: externalOnDemand, injectControls: canInjectControls,
@@ -8209,7 +8659,7 @@ extension LocalImageGenerator {
         graph.variable(image), scaleFactor: imageScaleFactor)
       let textImages: [DynamicGraph.Tensor<FloatType>]
       if modifier == .kontext || modifier == .kontextKv || modifier == .qwenimageEditPlus
-        || modifier == .qwenimageEdit2511
+        || modifier == .qwenimageEdit2511 || modifier == .fl2va || modifier == .ref2va
       {
         textImages = [image] + shuffles.map { graph.variable($0.0) }
       } else {
@@ -8277,6 +8727,9 @@ extension LocalImageGenerator {
       }
       var batchSize = (batchSize, 0)
       switch modelVersion {
+      case .minimaxH3:
+        let frames = Int(configuration.numFrames)
+        batchSize = (frames == 1 ? 1 : ((max(frames, 5) - 5 + 16) / 17) * 5 + 2, 0)
       case .svdI2v:
         batchSize = (Int(configuration.numFrames), 0)
       case .hunyuanVideo, .wan21_1_3b, .wan21_14b, .wan22_5b, .longcatVideoAvatar1_5:
@@ -8291,8 +8744,10 @@ extension LocalImageGenerator {
           hasCustom: custom != nil)
       case .auraflow, .flux1, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
         .ssd1b, .v1, .v2, .wurstchenStageB, .wurstchenStageC, .hiDreamI1, .hiDreamO1, .qwenImage,
-        .qwenImage2_1, .cosmos2_5_2b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .seedvr2_3b,
-        .seedvr2_7b, .ideogram4, .krea2:
+        .qwenImage2_1, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .ernieImage, .flux2,
+        .flux2_9b, .flux2_4b, .flux3_5b,
+        .mossImage, .minimaxH3Image,
+        .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2:
         break
       }
       let imageSize: Int
@@ -8452,7 +8907,8 @@ extension LocalImageGenerator {
       }
       let imageCond = encodeImageCond(
         startHeight: startHeight, startWidth: startWidth, graph: graph,
-        image: firstPassImage, depth: depthImage, custom: customImage, shuffles: shuffles,
+        image: firstPassImage, depth: depthImage, custom: customImage,
+        shuffles: shuffles,
         modifier: modifier,
         version: modelVersion, firstStage: firstStage, usesFlashAttention: isMFAEnabled)
       var initMask1Maybe: DynamicGraph.Tensor<FloatType>? = initMask1
@@ -8473,6 +8929,7 @@ extension LocalImageGenerator {
           sampler: sampler, scale: imageScale, tokenLengthUncond: tokenLengthUncond,
           tokenLengthCond: tokenLengthCond), sample: sample,
         conditionImage: maskedImage1 ?? imageCond.0, referenceImages: imageCond.1,
+        referenceAudios: [],
         mask: initMask1Maybe,
         negMask: initNegMaskMaybe,
         conditioning: c, tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
@@ -8511,7 +8968,10 @@ extension LocalImageGenerator {
           at: initTimestep.startStep, sampling: sampling)
         let noiseScaleFactor = sampler.noiseScaleFactor(
           at: initTimestep.startStep, sampling: sampling)
-        zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+        zEnc = sampleAdd(
+          sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+          version: modelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
         pureNoise = false
       } else {
         zEnc = noise
@@ -8587,6 +9047,7 @@ extension LocalImageGenerator {
             sampler.sample(
               x_T, unets: intermediateResult?.unets ?? [nil], sample: sample,
               conditionImage: maskedImage2 ?? imageCond.0, referenceImages: imageCond.1,
+              referenceAudios: [],
               mask: initMask2Maybe,
               negMask: initNegMask2Maybe,
               conditioning: c,
@@ -8648,12 +9109,17 @@ extension LocalImageGenerator {
         let secondPassSampler = LocalImageGenerator.sampler(
           from: configuration.sampler, isCfgEnabled: isCfgEnabled,
           filePath: secondPassModelFilePath, modifier: modifier,
-          version: secondPassModelVersion, qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
+          version: secondPassModelVersion,
+          audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift),
+          qkNorm: qkNorm, dualAttentionLayers: dualAttentionLayers,
           distilledGuidanceLayers: distilledGuidanceLayers,
           activationQkScaling: activationQkScaling,
           activationProjScaling: activationProjScaling,
           activationFfnProjUpScaling: activationFfnProjUpScaling,
           activationFfnScaling: activationFfnScaling, usesFlashAttention: usesFlashAttention,
+          usesSolAttention: configuration.usesSolAttention,
+          solAttentionStart: Int(configuration.solAttentionStart),
+          solAttentionTau: configuration.solAttentionTau,
           objective: modelObjective,
           upcastAttention: modelUpcastAttention,
           externalOnDemand: externalOnDemand,
@@ -8693,7 +9159,8 @@ extension LocalImageGenerator {
             unets: modelPreloader.retrieveUNet(
               sampler: secondPassSampler, scale: imageScale, tokenLengthUncond: tokenLengthUncond,
               tokenLengthCond: tokenLengthCond),
-            sample: sample, conditionImage: nil, referenceImages: [], mask: initMask1,
+            sample: sample, conditionImage: nil, referenceImages: [], referenceAudios: [],
+            mask: initMask1,
             negMask: initNegMask, conditioning: c, tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond, extraProjection: extraProjection,
             injectedControls: [],  // TODO: Support injectedControls for this.
@@ -8726,7 +9193,10 @@ extension LocalImageGenerator {
             at: initTimestep.startStep, sampling: sampling)
           let noiseScaleFactor = sampler.noiseScaleFactor(
             at: initTimestep.startStep, sampling: sampling)
-          zEnc = sampleScaleFactor * sample + noiseScaleFactor * noise
+          zEnc = sampleAdd(
+            sample, noise: noise, scale: (sample: sampleScaleFactor, noise: noiseScaleFactor),
+            version: modelVersion,
+            audioShiftRatio: Float(Double(configuration.shiftForAudio) / sampling.shift))
           pureNoise = false
         } else {
           zEnc = noise
@@ -8763,6 +9233,7 @@ extension LocalImageGenerator {
               secondPassSampler.sample(
                 x_T, unets: intermediateResult?.unets ?? [nil], sample: sample,
                 conditionImage: maskedImage2 ?? imageCond.0, referenceImages: imageCond.1,
+                referenceAudios: [],
                 mask: initMask2, negMask: initNegMask2, conditioning: c,
                 tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
                 extraProjection: extraProjection, injectedControls: injectedControls,
@@ -8803,6 +9274,7 @@ extension LocalImageGenerator {
         x, modifier: modifier, version: modelVersion, imageCond: imageCond)
       if DeviceCapability.isLowPerformance {
         graph.garbageCollect()
+        DynamicGraph.vacuum()
       }
       if modelVersion == .v2 || modelVersion == .sdxlBase || modelVersion == .sdxlRefiner
         || modelVersion == .ssd1b
@@ -8822,10 +9294,15 @@ extension LocalImageGenerator {
         if !DeviceCapability.isMFAAttentionFaster {
           DynamicGraph.flags.insert(.disableMFAAttention)
         }
-        if !DeviceCapability.isMFAAppleNeuralEngineEnabled.load(ordering: .acquiring) {
+        switch DeviceCapability.appleNeuralEngineState.load(ordering: .acquiring) {
+        case .disabled:
           DynamicGraph.flags.insert(.disableMFAAppleNeuralEngine)
-        } else {
+        case .appleNeuralEngineOnly:
           DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.insert(.disableMFAAppleNeuralEngineAndGpu)
+        case .appleNeuralEngineAndGPU:
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngine)
+          DynamicGraph.flags.remove(.disableMFAAppleNeuralEngineAndGpu)
         }
       }
       let firstStageResult = modelPreloader.consumeFirstStageDecode(

@@ -69,12 +69,15 @@ public protocol UNetProtocol {
     modifier: SamplerModifier,
     qkNorm: Bool, dualAttentionLayers: [Int], upcastAttention: Bool,
     usesFlashAttention: UseFlashAttention,
+    usesSolAttention: Bool,
+    solAttentionStart: Int, solAttentionTau: Float,
     injectControlsAndAdapters: InjectControlsAndAdapters<FloatType>, lora: [LoRAConfiguration],
     isQuantizedModel: Bool, canRunLoRASeparately: Bool, inputs xT: DynamicGraph.Tensor<FloatType>,
     _ timestep: DynamicGraph.Tensor<FloatType>?, _ c: [DynamicGraph.AnyTensor],
     tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool,
     extraProjection: DynamicGraph.Tensor<FloatType>?,
     injectedControlsAndAdapters: InjectedControlsAndAdapters<FloatType>, referenceImageCount: Int,
+    referenceAudioCount: Int,
     tiledDiffusion: TiledConfiguration, teaCache: TeaCacheConfiguration,
     causalInference: (Int, pad: Int), isBF16: Bool, activationQkScaling: [Int: Int],
     activationProjScaling: [Int: Int], activationFfnProjUpScaling: [Int: Int],
@@ -82,7 +85,7 @@ public protocol UNetProtocol {
   ) -> Bool
 
   func callAsFunction(
-    timestep: Float,
+    timestep: (now: Float, next: Float), audioShiftRatio: Float,
     inputs: DynamicGraph.Tensor<FloatType>, _: DynamicGraph.Tensor<FloatType>?,
     _: [DynamicGraph.AnyTensor], extraProjection: DynamicGraph.Tensor<FloatType>?,
     injectedControlsAndAdapters: (
@@ -94,7 +97,8 @@ public protocol UNetProtocol {
       injectedT2IAdapters: [DynamicGraph.Tensor<FloatType>],
       injectedAttentionKVs: [DynamicGraph.Tensor<FloatType>]
     ),
-    injectedIPAdapters: [DynamicGraph.Tensor<FloatType>], referenceImageCount: Int, step: Int,
+    injectedIPAdapters: [DynamicGraph.Tensor<FloatType>], referenceImageCount: Int,
+    referenceAudioCount: Int, step: Int,
     tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool,
     tiledDiffusion: TiledConfiguration, controlNets: inout [Model?]
   ) -> DynamicGraph.Tensor<FloatType>
@@ -155,6 +159,8 @@ extension UNetProtocol {
       rEmbed[0..<batchSize, 0..<64] = rTimeEmbed
       rEmbed[0..<batchSize, 64..<128] = rZeros
       return graph.variable(Tensor<FloatType>(from: rEmbed).toGPU(0))
+    case .flux3_5b, .cosmos2_5_2_9b, .minimaxH3, .mossImage, .minimaxH3Image:
+      return nil
     }
   }
 }
@@ -162,7 +168,7 @@ extension UNetProtocol {
 public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint>(
   of: FloatType.Type = FloatType.self, graph: DynamicGraph, index: Int, batchSize: Int,
   tokenLengthUncond: Int, tokenLengthCond: Int, conditions: [DynamicGraph.AnyTensor],
-  referenceImageCount: Int, version: ModelVersion, modifier: SamplerModifier, isCfgEnabled: Bool
+  referenceImageCount: Int, referenceAudioCount: Int = 0, version: ModelVersion, modifier: SamplerModifier, isCfgEnabled: Bool
 )
   -> [DynamicGraph.AnyTensor]
 {
@@ -370,13 +376,13 @@ public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint
       }
   case .cosmos2_5_2b:
     return conditions[0..<1]
-      + conditions[1..<(1 + CosmosFixedTimeConditionCount)].map {
+      + conditions[1..<(1 + CosmosFixedTimeConditionCount(layers: 28))].map {
         let shape = $0.shape
         return DynamicGraph.Tensor<Float>($0)[
           index..<(index + 1), 0..<shape[1], 0..<shape[2]
         ].copied()
       }
-      + conditions[(1 + CosmosFixedTimeConditionCount)..<conditions.count]
+      + conditions[(1 + CosmosFixedTimeConditionCount(layers: 28))..<conditions.count]
   case .flux2, .flux2_9b, .flux2_4b:
     if modifier == .kontextKv && referenceImageCount > 0 {
       let cachedKVCount: Int
@@ -515,11 +521,55 @@ public func UNetExtractConditions<FloatType: TensorNumeric & BinaryFloatingPoint
       ].copied(),
     ])
     return extractedConditions
+  case .flux3_5b:
+    let endIndex = referenceImageCount > 0 ? 3 : 2
+    return conditions[0..<endIndex]
+      + conditions[endIndex..<conditions.count].map {
+        let shape = $0.shape
+        return DynamicGraph.Tensor<Float>($0)[
+          index..<(index + 1), 0..<shape[1], 0..<shape[2]
+        ].copied()
+      }
+  case .cosmos2_5_2_9b:
+    let layers = version == .cosmos2_5_2_9b ? 40 : 28
+    let fixedTimeConditionCount = CosmosFixedTimeConditionCount(layers: layers)
+    return conditions[0..<1]
+      + conditions[1..<(1 + fixedTimeConditionCount)].map {
+        let shape = $0.shape
+        return DynamicGraph.Tensor<Float>($0)[
+          index..<(index + 1), 0..<shape[1], 0..<shape[2]
+        ].copied()
+      }
+      + conditions[(1 + fixedTimeConditionCount)..<conditions.count]
+  case .minimaxH3, .minimaxH3Image:
+    let includeAudio = version == .minimaxH3
+    let fixedConditionCount =
+      50
+      * ((includeAudio ? 18 : 12) + (referenceImageCount > 0 ? 6 : 0)
+        + (referenceAudioCount > 0 ? 6 : 0)) + (includeAudio ? 4 : 2)
+    let prefixCount = 2 + referenceImageCount + referenceAudioCount
+    precondition(conditions.count == fixedConditionCount + prefixCount)
+    let fixedConditions = conditions[prefixCount...].map {
+      let shape = $0.shape
+      return DynamicGraph.Tensor<FloatType>($0)[
+        index..<(index + 1), 0..<shape[1], 0..<shape[2]
+      ].copied().reshaped(.WC(shape[1], shape[2]))
+    }
+    return Array(conditions[0..<prefixCount]) + fixedConditions
+  case .mossImage:
+    // Rotary and text are followed by 6 shared modulation chunks and the head shift / scale.
+    return conditions[0..<2]
+      + conditions[2..<conditions.count].map {
+        let shape = $0.shape
+        return DynamicGraph.Tensor<Float>($0)[
+          index..<(index + 1), 0..<shape[1], 0..<shape[2]
+        ].copied()
+      }
   }
 }
 
 enum ModelBuilderOrModel {
-  case modelBuilder(ModelBuilder<Void>)
+  case modelBuilder(ModelBuilder<Bool>)
   case model(Model)
   public var unwrapped: AnyModel {
     switch self {
@@ -555,31 +605,35 @@ enum ModelBuilderOrModel {
       modelBuilder.cancel()
     }
   }
-  public func compile(inputs: [DynamicGraph_Any], isEager: Bool = false) {
+  public func compile(_ parameter: Bool = false, inputs: [DynamicGraph_Any], isEager: Bool = false)
+  {
     switch self {
     case .model(let model):
       model.compile(inputs: inputs, isEager: isEager)
     case .modelBuilder(let modelBuilder):
-      modelBuilder.compile(inputs: inputs, isEager: isEager)
+      modelBuilder.compile(parameter, inputs: inputs, isEager: isEager)
     }
   }
-  public func compile(inputs: DynamicGraph_Any..., isEager: Bool = false) {
-    compile(inputs: inputs, isEager: isEager)
+  public func compile(_ parameter: Bool = false, inputs: DynamicGraph_Any..., isEager: Bool = false)
+  {
+    compile(parameter, inputs: inputs, isEager: isEager)
   }
   public func callAsFunction<T: DynamicGraph.AnyTensorGroup>(
-    inputs firstInput: T, _ restInputs: [DynamicGraph_Any], streamContext: StreamContext? = nil
+    _ parameter: Bool = false, inputs firstInput: T, _ restInputs: [DynamicGraph_Any],
+    streamContext: StreamContext? = nil
   ) -> [T.AnyTensor] {
     switch self {
     case .model(let model):
       return model(inputs: firstInput, restInputs, streamContext: streamContext)
     case .modelBuilder(let modelBuilder):
-      return modelBuilder(inputs: firstInput, restInputs, streamContext: streamContext)
+      return modelBuilder(parameter, inputs: firstInput, restInputs, streamContext: streamContext)
     }
   }
   public func callAsFunction<T: DynamicGraph.AnyTensorGroup>(
-    inputs firstInput: T, _ restInputs: DynamicGraph_Any..., streamContext: StreamContext? = nil
+    _ parameter: Bool = false, inputs firstInput: T, _ restInputs: DynamicGraph_Any...,
+    streamContext: StreamContext? = nil
   ) -> [T.AnyTensor] {
-    return self(inputs: firstInput, restInputs, streamContext: streamContext)
+    return self(parameter, inputs: firstInput, restInputs, streamContext: streamContext)
   }
 }
 
@@ -587,6 +641,8 @@ public struct UNetFromNNC<FloatType: TensorNumeric & BinaryFloatingPoint>: UNetP
   var teaCache: TeaCache<FloatType>? = nil
   var unet: ModelBuilderOrModel? = nil
   var unconditionalUNet: ModelBuilderOrModel? = nil
+  private var usesSolAttention = false
+  private var solAttentionStart = 2
   var previewer: Model? = nil
   var unetWeightMapper: ModelWeightMapper? = nil
   var timeEmbed: Model? = nil
@@ -619,6 +675,8 @@ public func externalOnDemandPartially(
       .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b, .ltx2, .ltx2_3, .seedvr2_3b,
       .seedvr2_7b, .ideogram4, .krea2, .longcatVideoAvatar1_5:
       return true
+    case .flux3_5b, .cosmos2_5_2_9b, .minimaxH3, .mossImage, .minimaxH3Image:
+      return true
     }
   }
 }
@@ -640,12 +698,15 @@ extension UNetFromNNC {
     version: ModelVersion, modifier: SamplerModifier,
     qkNorm: Bool, dualAttentionLayers: [Int], upcastAttention: Bool,
     usesFlashAttention useFlashAttention: UseFlashAttention,
+    usesSolAttention: Bool,
+    solAttentionStart: Int, solAttentionTau: Float,
     injectControlsAndAdapters: InjectControlsAndAdapters<FloatType>, lora: [LoRAConfiguration],
     isQuantizedModel: Bool, canRunLoRASeparately: Bool, inputs xT: DynamicGraph.Tensor<FloatType>,
     _ timestep: DynamicGraph.Tensor<FloatType>?, _ c: [DynamicGraph.AnyTensor],
     tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool,
     extraProjection: DynamicGraph.Tensor<FloatType>?,
     injectedControlsAndAdapters: InjectedControlsAndAdapters<FloatType>, referenceImageCount: Int,
+    referenceAudioCount: Int,
     tiledDiffusion: TiledConfiguration, teaCache teaCacheConfiguration: TeaCacheConfiguration,
     causalInference: (Int, pad: Int), isBF16: Bool, activationQkScaling: [Int: Int],
     activationProjScaling: [Int: Int], activationFfnProjUpScaling: [Int: Int],
@@ -720,29 +781,29 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textShape = $0[1].shape
+          ModelBuilder { _, inputs in
+            let textShape = inputs[1].shape
             return LoRAIdeogram4(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textShape[1], usesFlashAttention: valueOr(useFlashAttention, .scale1),
               LoRAConfiguration: configuration
             ).1
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textShape = $0[1].shape
+          ModelBuilder { _, inputs in
+            let textShape = inputs[1].shape
             return Ideogram4(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textShape[1], usesFlashAttention: valueOr(useFlashAttention, .scale1)
             ).1
           })
       }
       if c.count > Ideogram4ConditionCount {
         unconditionalUNet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             return Ideogram4(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth, textLength: 0,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth, textLength: 0,
               usesFlashAttention: valueOr(useFlashAttention, .scale1)
             ).1
           })
@@ -1229,10 +1290,10 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             return LoRAHunyuan(
-              time: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
-              textLength: $0[3].shape[1],
+              time: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
+              textLength: inputs[3].shape[1],
               channels: 3072, layers: (20, 40),
               usesFlashAttention: valueOr(useFlashAttention, .scaleMerged),
               outputResidual: isTeaCacheEnabled, inputResidual: false,
@@ -1258,10 +1319,10 @@ extension UNetFromNNC {
         }
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             return Hunyuan(
-              time: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
-              textLength: $0[3].shape[1],
+              time: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
+              textLength: inputs[3].shape[1],
               channels: 3072, layers: (20, 40),
               usesFlashAttention: valueOr(useFlashAttention, .scaleMerged),
               outputResidual: isTeaCacheEnabled, inputResidual: false
@@ -1494,7 +1555,7 @@ extension UNetFromNNC {
       if didRunLoRASeparately {
         configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder { inputs in
+          ModelBuilder { _, inputs in
             LoRAQwenImage2_1(
               FloatType.self, batchSize: inputs[0].shape[0],
               height: inputs[0].shape[1], width: inputs[0].shape[2],
@@ -1506,7 +1567,7 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder { inputs in
+          ModelBuilder { _, inputs in
             QwenImage2_1(
               FloatType.self, batchSize: inputs[0].shape[0],
               height: inputs[0].shape[1], width: inputs[0].shape[2],
@@ -1533,16 +1594,16 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             let referenceSequenceLength: Int
-            let textLength = $0[$0.count - 719].shape[1]
+            let textLength = inputs[inputs.count - 719].shape[1]
             if referenceImageCount > 0 {
-              referenceSequenceLength = $0[2].shape[1]
+              referenceSequenceLength = inputs[2].shape[1]
             } else {
               referenceSequenceLength = 0
             }
             return LoRAQwenImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, referenceSequenceLength: referenceSequenceLength,
               channels: 3_072, layers: 60,
               usesFlashAttention: valueOr(useFlashAttention, isBF16 ? .scaleMerged : .scale1),
@@ -1557,16 +1618,16 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             let referenceSequenceLength: Int
-            let textLength = $0[$0.count - 719].shape[1]
+            let textLength = inputs[inputs.count - 719].shape[1]
             if referenceImageCount > 0 {
-              referenceSequenceLength = $0[2].shape[1]
+              referenceSequenceLength = inputs[2].shape[1]
             } else {
               referenceSequenceLength = 0
             }
             return QwenImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, referenceSequenceLength: referenceSequenceLength,
               channels: 3_072, layers: 60,
               usesFlashAttention: valueOr(useFlashAttention, isBF16 ? .scaleMerged : .scale1),
@@ -1594,10 +1655,10 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[$0.count - 130].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[inputs.count - 130].shape[1]
             return LoRAZImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength,
               channels: 3_840, layers: 30, activationQkScaling: activationQkScaling,
               activationProjScaling: activationProjScaling,
@@ -1610,10 +1671,10 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[$0.count - 130].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[inputs.count - 130].shape[1]
             return ZImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength,
               channels: 3_840, layers: 30, activationQkScaling: activationQkScaling,
               activationProjScaling: activationProjScaling,
@@ -1639,10 +1700,10 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[3].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[3].shape[1]
             return LoRAErnieImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, layers: 36, channels: 4_096,
               usesFlashAttention: valueOr(useFlashAttention, .scale1),
               LoRAConfiguration: configuration
@@ -1650,10 +1711,10 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[3].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[3].shape[1]
             return ErnieImage(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, layers: 36, channels: 4_096,
               usesFlashAttention: valueOr(useFlashAttention, .scale1)
             ).1
@@ -1674,20 +1735,20 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textShape = $0[1].shape
+          ModelBuilder { _, inputs in
+            let textShape = inputs[1].shape
             return LoRAKrea2(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textShape[1], usesFlashAttention: valueOr(useFlashAttention, .scale1),
               LoRAConfiguration: configuration
             ).1
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textShape = $0[1].shape
+          ModelBuilder { _, inputs in
+            let textShape = inputs[1].shape
             return Krea2(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textShape[1], usesFlashAttention: valueOr(useFlashAttention, .scale1)
             ).1
           })
@@ -1719,21 +1780,21 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             let referenceSequenceLength: Int
             let tokenLength: Int
             if modifier == .kontextKv && referenceImageCount > 0 {
-              referenceSequenceLength = $0[$0.count - 1].shape[1]
-              tokenLength = $0[2].shape[1]
+              referenceSequenceLength = inputs[inputs.count - 1].shape[1]
+              tokenLength = inputs[2].shape[1]
             } else if referenceImageCount > 0 {
-              referenceSequenceLength = $0[2].shape[1]
-              tokenLength = $0[3].shape[1]
+              referenceSequenceLength = inputs[2].shape[1]
+              tokenLength = inputs[3].shape[1]
             } else {
               referenceSequenceLength = 0
-              tokenLength = $0[2].shape[1]
+              tokenLength = inputs[2].shape[1]
             }
             return LoRAFlux2(
-              batchSize: $0[0].shape[0], tokenLength: tokenLength,
+              batchSize: inputs[0].shape[0], tokenLength: tokenLength,
               referenceSequenceLength: referenceSequenceLength,
               height: tiledHeight, width: tiledWidth, channels: channels, layers: layers,
               usesFlashAttention: valueOr(useFlashAttention, .scale1),
@@ -1743,21 +1804,21 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
+          ModelBuilder { _, inputs in
             let referenceSequenceLength: Int
             let tokenLength: Int
             if modifier == .kontextKv && referenceImageCount > 0 {
-              referenceSequenceLength = $0[$0.count - 1].shape[1]
-              tokenLength = $0[2].shape[1]
+              referenceSequenceLength = inputs[inputs.count - 1].shape[1]
+              tokenLength = inputs[2].shape[1]
             } else if referenceImageCount > 0 {
-              referenceSequenceLength = $0[2].shape[1]
-              tokenLength = $0[3].shape[1]
+              referenceSequenceLength = inputs[2].shape[1]
+              tokenLength = inputs[3].shape[1]
             } else {
               referenceSequenceLength = 0
-              tokenLength = $0[2].shape[1]
+              tokenLength = inputs[2].shape[1]
             }
             return Flux2(
-              batchSize: $0[0].shape[0], tokenLength: tokenLength,
+              batchSize: inputs[0].shape[0], tokenLength: tokenLength,
               referenceSequenceLength: referenceSequenceLength,
               height: tiledHeight, width: tiledWidth, channels: channels, layers: layers,
               usesFlashAttention: valueOr(useFlashAttention, .scale1),
@@ -1780,20 +1841,20 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[2 + CosmosFixedTimeConditionCount].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[2 + CosmosFixedTimeConditionCount(layers: 28)].shape[1]
             return LoRACosmos(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, usesFlashAttention: valueOr(useFlashAttention, .scale1),
               LoRAConfiguration: configuration
             ).0
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let textLength = $0[2 + CosmosFixedTimeConditionCount].shape[1]
+          ModelBuilder { _, inputs in
+            let textLength = inputs[2 + CosmosFixedTimeConditionCount(layers: 28)].shape[1]
             return Cosmos(
-              batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
               textLength: textLength, usesFlashAttention: valueOr(useFlashAttention, .scale1)
             ).1
           })
@@ -1808,10 +1869,10 @@ extension UNetFromNNC {
       tileScaleFactor = 32
       didRunLoRASeparately = false
       unet = ModelBuilderOrModel.modelBuilder(
-        ModelBuilder {
+        ModelBuilder { _, inputs in
           return HiDreamO1(
-            batchSize: $0[0].shape[0], height: tiledHeight, width: tiledWidth,
-            textLength: $0[3].shape[1], layers: 36, hiddenSize: 4_096,
+            batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
+            textLength: inputs[3].shape[1], layers: 36, hiddenSize: 4_096,
             intermediateSize: 12_288)
         })
     case .hiDreamI1:
@@ -1896,10 +1957,10 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let shape = $0[0].shape
-            let audioFrames = $0[1].shape[1]
-            let textLength = $0[5].shape[1]
+          ModelBuilder { _, inputs in
+            let shape = inputs[0].shape
+            let audioFrames = inputs[1].shape[1]
+            let textLength = inputs[5].shape[1]
             return LoRALTX2(
               time: shape[0], h: shape[1], w: shape[2], textLength: textLength,
               audioFrames: audioFrames, channels: (4096, 2048), layers: 48,
@@ -1912,10 +1973,10 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let shape = $0[0].shape
-            let audioFrames = $0[1].shape[1]
-            let textLength = $0[5].shape[1]
+          ModelBuilder { _, inputs in
+            let shape = inputs[0].shape
+            let audioFrames = inputs[1].shape[1]
+            let textLength = inputs[5].shape[1]
             return LTX2(
               time: shape[0], h: shape[1], w: shape[2], textLength: textLength,
               audioFrames: audioFrames, channels: (4096, 2048), layers: 48,
@@ -1945,10 +2006,10 @@ extension UNetFromNNC {
         let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
         configuration.keys = keys
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let shape = $0[0].shape
-            let audioFrames = $0[1].shape[1]
-            let textLength = $0[$0.count - 2].shape[1]
+          ModelBuilder { _, inputs in
+            let shape = inputs[0].shape
+            let audioFrames = inputs[1].shape[1]
+            let textLength = inputs[inputs.count - 2].shape[1]
             return LoRALTX2(
               time: shape[0], h: shape[1], w: shape[2], textLength: textLength,
               audioFrames: audioFrames, channels: (4096, 2048), layers: 48,
@@ -1961,10 +2022,10 @@ extension UNetFromNNC {
           })
       } else {
         unet = ModelBuilderOrModel.modelBuilder(
-          ModelBuilder {
-            let shape = $0[0].shape
-            let audioFrames = $0[1].shape[1]
-            let textLength = $0[$0.count - 2].shape[1]
+          ModelBuilder { _, inputs in
+            let shape = inputs[0].shape
+            let audioFrames = inputs[1].shape[1]
+            let textLength = inputs[inputs.count - 2].shape[1]
             return LTX2(
               time: shape[0], h: shape[1], w: shape[2], textLength: textLength,
               audioFrames: audioFrames, channels: (4096, 2048), layers: 48,
@@ -1986,12 +2047,296 @@ extension UNetFromNNC {
       didRunLoRASeparately = false
       let configuration: SeedVR2DiTConfiguration = version == .seedvr2_7b ? ._7B : ._3B
       unet = ModelBuilderOrModel.modelBuilder(
-        ModelBuilder {
+        ModelBuilder { _, inputs in
           SeedVR2DiT(
             configuration: configuration, frames: 1, latentHeight: tiledHeight,
             latentWidth: tiledWidth,
-            textLength: $0[2].shape[0],
+            textLength: inputs[2].shape[0],
             usesFlashAttention: valueOr(useFlashAttention, .scaleMerged))
+        })
+    case .flux3_5b:
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 8, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 8, startHeight) : startHeight
+      tiledAudioHeight = 0
+      tileScaleFactor = 8
+      didRunLoRASeparately =
+        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
+        && canRunLoRASeparately
+      if didRunLoRASeparately {
+        let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        configuration.keys = keys
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let referenceSequenceLength = referenceImageCount > 0 ? inputs[2].shape[1] : 0
+            let tokenLength = inputs[referenceImageCount > 0 ? 3 : 2].shape[1]
+            return LoRAFlux3(
+              batchSize: inputs[0].shape[0], tokenLength: tokenLength,
+              referenceSequenceLength: referenceSequenceLength,
+              height: tiledHeight, width: tiledWidth, channels: 3_072, layers: (5, 28),
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              LoRAConfiguration: configuration
+            ).1
+          })
+      } else {
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let referenceSequenceLength = referenceImageCount > 0 ? inputs[2].shape[1] : 0
+            let tokenLength = inputs[referenceImageCount > 0 ? 3 : 2].shape[1]
+            return Flux3(
+              batchSize: inputs[0].shape[0], tokenLength: tokenLength,
+              referenceSequenceLength: referenceSequenceLength,
+              height: tiledHeight, width: tiledWidth, channels: 3_072, layers: (5, 28),
+              usesFlashAttention: valueOr(useFlashAttention, .scale1)
+            ).1
+          })
+      }
+    case .cosmos2_5_2_9b:
+      let layers = version == .cosmos2_5_2_9b ? 40 : 28
+      let fixedTimeConditionCount = CosmosFixedTimeConditionCount(layers: layers)
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 8, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 8, startHeight) : startHeight
+      tiledAudioHeight = 0
+      tileScaleFactor = 8
+      didRunLoRASeparately =
+        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
+        && canRunLoRASeparately
+      if didRunLoRASeparately {
+        let keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+        configuration.keys = keys
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let textLength = inputs[2 + fixedTimeConditionCount].shape[1]
+            return LoRACosmos(
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
+              textLength: textLength, layers: layers,
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              LoRAConfiguration: configuration
+            ).0
+          })
+      } else {
+        unet = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let textLength = inputs[2 + fixedTimeConditionCount].shape[1]
+            return Cosmos(
+              batchSize: inputs[0].shape[0], height: tiledHeight, width: tiledWidth,
+              textLength: textLength, layers: layers,
+              usesFlashAttention: valueOr(useFlashAttention, .scale1)
+            ).1
+          })
+      }
+    case .minimaxH3:
+      let textLength = isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond
+      let visionLength = c[0].shape[1] - textLength
+      let videoLatentFrames = batchSize / (isCfgEnabled ? 2 : 1)
+      startHeight -= MiniMaxH3AudioHeight(
+        videoLatentFrames: videoLatentFrames, latentWidth: startWidth)
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 4, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 4, startHeight) : startHeight
+      tiledAudioHeight = MiniMaxH3AudioHeight(
+        videoLatentFrames: videoLatentFrames, latentWidth: tiledWidth)
+      tileScaleFactor = 4
+      didRunLoRASeparately =
+        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
+        && canRunLoRASeparately
+      if didRunLoRASeparately {
+        configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+      }
+      let usesLoRA = didRunLoRASeparately
+      let frames = videoLatentFrames == 1 ? 1 : (videoLatentFrames - 2) / 5 * 17 + 5
+      let audioLength = 2 * Int((Double(frames) / 24 * 40).rounded())
+      // A reference clip is its latent frames stacked: here only its number of rows matters, so the
+      // frames count toward the height.
+      let referenceImageSizes = c[2..<(2 + referenceImageCount)].map {
+        (height: $0.shape[0] * $0.shape[1] * 2, width: $0.shape[2] * 2)
+      }
+      let referenceAudioLengths = c[
+        (2 + referenceImageCount)..<(2 + referenceImageCount + referenceAudioCount)
+      ].map { $0.shape[1] }
+      #if os(macOS) || os(iOS) || os(tvOS)
+        self.usesSolAttention =
+          usesSolAttention && useFlashAttention != .none
+          && !DynamicGraph.flags.contains(.disableMFA)
+          && !DynamicGraph.flags.contains(.disableMFAAttention)
+      #else
+        self.usesSolAttention = false
+      #endif
+      let usesSolAttention = self.usesSolAttention
+      self.solAttentionStart = max(0, solAttentionStart)
+      unet = .modelBuilder(
+        ModelBuilder { eligibleForApproximation, inputs in
+          let videoFrames = isTeaCacheEnabled ? videoLatentFrames : inputs[0].shape[0]
+          let videoHeight = isTeaCacheEnabled ? tiledHeight : inputs[0].shape[1]
+          let videoWidth = isTeaCacheEnabled ? tiledWidth : inputs[0].shape[2]
+          let textLength =
+            isTeaCacheEnabled
+            ? inputs[0].shape[1] - audioLength - videoFrames * videoHeight / 2 * (videoWidth / 2)
+              - referenceImageSizes.reduce(0) { $0 + $1.height / 2 * ($1.width / 2) }
+              - referenceAudioLengths.reduce(0, +)
+            : inputs[2].shape[1]
+          let sequenceLength = inputs[isTeaCacheEnabled ? 1 : 3].shape[1]
+          let videoLength = videoFrames * videoHeight / 2 * (videoWidth / 2)
+          let solAttention: (eligibleForApproximation: Range<Int>, tau: Float)? =
+            usesSolAttention
+            ? (
+              eligibleForApproximation ? (sequenceLength - videoLength)..<sequenceLength : 0..<0,
+              solAttentionTau
+            )
+            : nil
+          if usesLoRA {
+            return LoRAMiniMaxH3(
+              hiddenSize: 5_376, layers: isTeaCacheEnabled ? 49 : 50,
+              startLayer: isTeaCacheEnabled ? 1 : 0,
+              textLength: textLength, audioLength: audioLength,
+              videoFrames: videoFrames, videoHeight: videoHeight, videoWidth: videoWidth,
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              usesSolAttention: solAttention,
+              referenceImageSizes: referenceImageSizes,
+              referenceAudioLengths: referenceAudioLengths,
+              visionLength: visionLength, outputResidual: isTeaCacheEnabled,
+              LoRAConfiguration: configuration
+            ).1
+          }
+          return MiniMaxH3(
+            hiddenSize: 5_376, layers: isTeaCacheEnabled ? 49 : 50,
+            startLayer: isTeaCacheEnabled ? 1 : 0,
+            textLength: textLength, audioLength: audioLength,
+            videoFrames: videoFrames, videoHeight: videoHeight, videoWidth: videoWidth,
+            usesFlashAttention: valueOr(useFlashAttention, .scale1),
+            usesSolAttention: solAttention,
+            referenceImageSizes: referenceImageSizes, referenceAudioLengths: referenceAudioLengths,
+            visionLength: visionLength, outputResidual: isTeaCacheEnabled
+          ).1
+        })
+      if isTeaCacheEnabled {
+        let reducedModel = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let textLength =
+              inputs[0].shape[1] - audioLength - videoLatentFrames * tiledHeight / 2
+              * (tiledWidth / 2)
+              - referenceImageSizes.reduce(0) { $0 + $1.height / 2 * ($1.width / 2) }
+              - referenceAudioLengths.reduce(0, +)
+            if usesLoRA {
+              return LoRAMiniMaxH3(
+                hiddenSize: 5_376, layers: 0, startLayer: 1,
+                textLength: textLength, audioLength: audioLength,
+                videoFrames: videoLatentFrames, videoHeight: tiledHeight, videoWidth: tiledWidth,
+                usesFlashAttention: valueOr(useFlashAttention, .scale1),
+                referenceImageSizes: referenceImageSizes,
+                referenceAudioLengths: referenceAudioLengths,
+                visionLength: visionLength, inputResidual: true, LoRAConfiguration: configuration
+              ).1
+            }
+            return MiniMaxH3(
+              hiddenSize: 5_376, layers: 0, startLayer: 1,
+              textLength: textLength, audioLength: audioLength,
+              videoFrames: videoLatentFrames, videoHeight: tiledHeight, videoWidth: tiledWidth,
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              referenceImageSizes: referenceImageSizes,
+              referenceAudioLengths: referenceAudioLengths,
+              visionLength: visionLength, inputResidual: true
+            ).1
+          })
+        let inferModel = ModelBuilderOrModel.modelBuilder(
+          ModelBuilder { _, inputs in
+            let videoShape = inputs[0].shape
+            if usesLoRA {
+              return LoRAMiniMaxH3(
+                hiddenSize: 5_376, layers: 1,
+                textLength: inputs[2].shape[1], audioLength: audioLength,
+                videoFrames: videoShape[0], videoHeight: videoShape[1], videoWidth: videoShape[2],
+                usesFlashAttention: valueOr(useFlashAttention, .scale1),
+                referenceImageSizes: referenceImageSizes,
+                referenceAudioLengths: referenceAudioLengths,
+                visionLength: visionLength, outputResidual: true, LoRAConfiguration: configuration
+              ).1
+            }
+            return MiniMaxH3(
+              hiddenSize: 5_376, layers: 1,
+              textLength: inputs[2].shape[1], audioLength: audioLength,
+              videoFrames: videoShape[0], videoHeight: videoShape[1], videoWidth: videoShape[2],
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              referenceImageSizes: referenceImageSizes,
+              referenceAudioLengths: referenceAudioLengths,
+              visionLength: visionLength, outputResidual: true
+            ).1
+          })
+        teaCache = TeaCache(
+          modelVersion: version, coefficients: teaCacheConfiguration.coefficients,
+          threshold: teaCacheConfiguration.threshold, steps: teaCacheConfiguration.steps,
+          maxSkipSteps: teaCacheConfiguration.maxSkipSteps,
+          reducedModel: reducedModel, inferModel: inferModel,
+          referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount)
+      }
+    case .mossImage:
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 8, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 8, startHeight) : startHeight
+      tiledAudioHeight = 0
+      tileScaleFactor = 8
+      didRunLoRASeparately =
+        !lora.isEmpty && rankOfLoRA > 0 && !isLoHa && runLoRASeparatelyIsPreferred
+        && canRunLoRASeparately
+      if didRunLoRASeparately {
+        configuration.keys = LoRALoader.keys(graph, of: lora.map { $0.file }, modelFile: filePath)
+      }
+      let usesLoRA = didRunLoRASeparately
+      unet = ModelBuilderOrModel.modelBuilder(
+        ModelBuilder { _, inputs in
+          // The negative branch skips block 22 (upstream `uncond_skip_layers`) by passing 0-length
+          // rotary embeddings to it.
+          if usesLoRA {
+            return LoRAMOSSImage(
+              FloatType.self, batchSize: inputs[0].shape[0], tokenLength: inputs[2].shape[1],
+              height: tiledHeight, width: tiledWidth, channels: 3_072, layers: 42,
+              skippableLayers: [22],
+              skipsLayers: inputs[inputs.count - 1].shape[0] == 0,
+              usesFlashAttention: valueOr(useFlashAttention, .scale1),
+              LoRAConfiguration: configuration
+            ).1
+          }
+          return MOSSImage(
+            FloatType.self, batchSize: inputs[0].shape[0], tokenLength: inputs[2].shape[1],
+            height: tiledHeight, width: tiledWidth, channels: 3_072, layers: 42,
+            skippableLayers: [22],
+            skipsLayers: inputs[inputs.count - 1].shape[0] == 0,
+            usesFlashAttention: valueOr(useFlashAttention, .scale1)
+          ).1
+        })
+    case .minimaxH3Image:
+      let textLength = isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond
+      let visionLength = c[0].shape[1] - textLength
+      tiledWidth =
+        tiledDiffusion.isEnabled ? min(tiledDiffusion.tileSize.width * 4, startWidth) : startWidth
+      tiledHeight =
+        tiledDiffusion.isEnabled
+        ? min(tiledDiffusion.tileSize.height * 4, startHeight) : startHeight
+      tiledAudioHeight = 0
+      tileScaleFactor = 4
+      // The LoRA graph only covers H3 with audio; H3 Image merges LoRA into its weights.
+      didRunLoRASeparately = false
+      let referenceImageSizes = c[2..<(2 + referenceImageCount)].map {
+        (height: $0.shape[1] * 2, width: $0.shape[2] * 2)
+      }
+      unet = .modelBuilder(
+        ModelBuilder { _, inputs in
+          return MiniMaxH3(
+            hiddenSize: 5_376, layers: 50, textLength: inputs[1].shape[1], audioLength: 0,
+            videoFrames: inputs[0].shape[0], videoHeight: inputs[0].shape[1],
+            videoWidth: inputs[0].shape[2], usesFlashAttention: valueOr(useFlashAttention, .scale1),
+            referenceImageSizes: referenceImageSizes, visionLength: visionLength,
+            includeAudio: false, pddSteps: MiniMaxH3Configuration.imageHeadSigmas.count
+          ).1
         })
     }
     // Need to assign version now such that sliceInputs will have the correct version.
@@ -2032,6 +2377,8 @@ extension UNetFromNNC {
         .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
         .longcatVideoAvatar1_5:
         fatalError()
+      case .flux3_5b, .cosmos2_5_2_9b, .minimaxH3, .mossImage, .minimaxH3Image:
+        fatalError()
       }
     }
     var inputs = [DynamicGraph.AnyTensor]()
@@ -2067,18 +2414,20 @@ extension UNetFromNNC {
       let inputs = sliceInputs(
         inputs, originalShape: shape, xyTiles: xTiles * yTiles, index: 0, inputStartYPad: 0,
         inputEndYPad: tiledHeight, inputStartXPad: 0, inputEndXPad: tiledWidth, modifier: modifier,
-        referenceImageCount: referenceImageCount)
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+        tokenLength: isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond)
       compile(
         unet, unconditionalUNet: unconditionalUNet, tokenLengthUncond: tokenLengthUncond,
         tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
-        referenceImageCount: referenceImageCount,
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
         inputs: [xT.reshaped(.NHWC(shape[0], tiledHeight + tiledAudioHeight, tiledWidth, shape[3]))]
           + inputs)
     } else {
       compile(
         unet, unconditionalUNet: unconditionalUNet, tokenLengthUncond: tokenLengthUncond,
         tokenLengthCond: tokenLengthCond, isCfgEnabled: isCfgEnabled,
-        referenceImageCount: referenceImageCount, inputs: [xT] + inputs)
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+        inputs: [xT] + inputs)
     }
     if let timeEmbed = timeEmbed, let timestep = timestep {
       timeEmbed.compile(inputs: timestep)
@@ -2095,6 +2444,8 @@ extension UNetFromNNC {
       .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
       .flux2_4b, .cosmos2_5_2b, .ideogram4, .krea2, .ltx2, .ltx2_3, .seedvr2_3b,
       .seedvr2_7b, .longcatVideoAvatar1_5:
+      modelKey = "dit"
+    case .flux3_5b, .cosmos2_5_2_9b, .minimaxH3, .mossImage, .minimaxH3Image:
       modelKey = "dit"
     }
     // Size-aware residency: pin the dit on the GPU whenever its weights fit, stream it
@@ -2113,15 +2464,34 @@ extension UNetFromNNC {
     // Auto: a generator that does not fit the weight budget is partly offloaded, one that
     // fits is pinned as before. DT_DIT_OFFLOAD_ALL stays as a manual override (=1 forces
     // partial offload even for a small DiT, =0 forces plain on-demand streaming).
+    let kvBlockSwap = ResidencyPolicy.kvDitBlockSwap
     let offloadAllWeights: Bool = {
       if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
-      return externalOnDemandResolved
+      return externalOnDemandResolved || kvBlockSwap
     }()
-    if externalOnDemandResolved && offloadAllWeights {
+    // pass37-B 分层驻留窗口：超大 DiT 部分换出时保留前 N 个 block 常驻（热层），
+    // 其余按 externalOnDemand 逐块换入。DT_DIT_LAYER_WINDOW=0 关闭；正整数显式指定层数；
+    // auto（默认）在部分换出时保留前 4 层。
+    let layerWindowKeepLayers: Int = {
+      guard offloadAllWeights else { return 0 }
+      if let env = ProcessInfo.processInfo.environment["DT_DIT_LAYER_WINDOW"] {
+        if env == "0" { return 0 }
+        if let n = Int(env), n > 0 { return n }
+        if env == "auto" { return ResidencyPolicy.adaptiveLayerWindowLayers(filePath: filePath) }
+      }
+      // 未设置/无法解析：保持 pass42b 保守默认 4；自适应仅在显式 auto 时启用（待 i8x/edit2509 验证后再翻默认）。
+      return 4
+    }()
+    let forcePartialOffload =
+      ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] == "1"
+    if (externalOnDemandResolved || forcePartialOffload) && offloadAllWeights {
       externalOnDemandPartially = true
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
-        print("[RESIDENCY] generator exceeds budget -> partial offload preferred")
+        print("[RESIDENCY] partial offload preferred (auto=\(externalOnDemandResolved), force=\(forcePartialOffload))")
       }
+    }
+    if layerWindowKeepLayers > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+      print("[DIT-WINDOW] keep first \(layerWindowKeepLayers) layers resident; rest externalOnDemand (partial=\(externalOnDemandPartially))")
     }
     let externalData: DynamicGraph.Store.Codec =
       externalOnDemandResolved && !offloadAllWeights
@@ -2134,6 +2504,17 @@ extension UNetFromNNC {
       }
       guard name.hasSuffix("-0]") else {  // Only weights, not bias.
         return false
+      }
+      // pass37-B 层窗口：前 layerWindowKeepLayers 个 block 常驻，不参与逐块换出。
+      if offloadAllWeights, layerWindowKeepLayers > 0 {
+        if let dot = name.range(of: "layers."),
+          let end = name[dot.upperBound...].firstIndex(where: { !$0.isNumber })
+        {
+          let numStr = String(name[dot.upperBound..<end])
+          if let idx = Int(numStr), idx < layerWindowKeepLayers {
+            return false
+          }
+        }
       }
       // Cards far below the checkpoint size: offload every weight tensor instead of only the
       // attention/FFN projections the table below knows about (auto when the DiT does not fit).
@@ -2295,6 +2676,24 @@ extension UNetFromNNC {
             case .kandinsky21, .svdI2v, .wurstchenStageC, .wurstchenStageB, .seedvr2_3b,
               .seedvr2_7b:
               fatalError()
+            case .flux3_5b:
+              return [Int: Int](
+                uniqueKeysWithValues: (0..<28).map {
+                  return ($0, $0)
+                })
+            case .mossImage:
+              return [Int: Int](
+                uniqueKeysWithValues: (0..<42).map {
+                  return ($0, $0)
+                })
+            case .cosmos2_5_2_9b:
+              let layers = version == .cosmos2_5_2_9b ? 40 : 28
+              return [Int: Int](
+                uniqueKeysWithValues: (0..<layers).map {
+                  return ($0, $0)
+                })
+            case .minimaxH3, .minimaxH3Image:
+              return [Int: Int](uniqueKeysWithValues: (0..<50).map { ($0, $0) })
             }
           }()
           ControlModelLoader<FloatType>.openStore(
@@ -2526,7 +2925,8 @@ extension UNetFromNNC {
   private func sliceInputs(
     _ inputs: [DynamicGraph.AnyTensor], originalShape: TensorShape, xyTiles: Int,
     index: Int, inputStartYPad: Int, inputEndYPad: Int, inputStartXPad: Int, inputEndXPad: Int,
-    modifier: SamplerModifier, referenceImageCount: Int
+    modifier: SamplerModifier, referenceImageCount: Int, referenceAudioCount: Int,
+    tokenLength tokenLengthParam: Int
   ) -> [DynamicGraph.AnyTensor] {
     let count = inputs.count
     return inputs.enumerated().map {
@@ -2915,6 +3315,128 @@ extension UNetFromNNC {
             inputStartXPad..<inputEndXPad, 0..<(shape[2] * shape[3])
           ].copied().reshaped(.NHWC(1, originalShape[0] * h * w, shape[2], shape[3]))
         }
+      case .flux3_5b:
+        if $0.0 == 0 {
+          let shape = $0.1.shape
+          let tokenLength = shape[1] - (originalShape[1] / 2) * (originalShape[2] / 2)
+          let graph = $0.1.graph
+          let imageEncoding = DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<shape[0], 0..<(shape[1] - tokenLength), 0..<shape[2],
+            0..<shape[3]
+          ].copied().reshaped(
+            .NHWC(1, originalShape[1] / 2, originalShape[2] / 2, shape[3]))
+          let tokenEncoding = DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<shape[0], (shape[1] - tokenLength)..<shape[1], 0..<shape[2], 0..<shape[3]
+          ]
+          .copied()
+          let h = inputEndYPad / 2 - inputStartYPad / 2
+          let w = inputEndXPad / 2 - inputStartXPad / 2
+          let sliceEncoding = imageEncoding[
+            0..<1, (inputStartYPad / 2)..<(inputEndYPad / 2),
+            (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<shape[3]
+          ].copied().reshaped(.NHWC(shape[0], h * w, 1, shape[3]))
+          var finalEncoding = graph.variable(
+            $0.1.kind, .NHWC(shape[0], h * w + tokenLength, 1, shape[3]), of: FloatType.self)
+          finalEncoding[0..<shape[0], 0..<(h * w), 0..<1, 0..<shape[3]] = sliceEncoding
+          finalEncoding[
+            0..<shape[0],
+            (h * w)..<(tokenLength + h * w),
+            0..<1, 0..<shape[3]] =
+            tokenEncoding
+          return finalEncoding
+        }
+      case .cosmos2_5_2_9b:
+        if $0.0 == 0 {
+          let shape = $0.1.shape
+          let imageEncoding = DynamicGraph.Tensor<FloatType>($0.1).reshaped(
+            .NHWC(1, originalShape[1] / 2, originalShape[2] / 2, shape[3]))
+          let h = inputEndYPad / 2 - inputStartYPad / 2
+          let w = inputEndXPad / 2 - inputStartXPad / 2
+          return imageEncoding[
+            0..<1, (inputStartYPad / 2)..<(inputEndYPad / 2),
+            (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<shape[3]
+          ].copied().reshaped(.NHWC(1, h * w, 1, shape[3]))
+        }
+      case .minimaxH3, .minimaxH3Image:
+        if $0.0 == 1 {
+          let rotary = DynamicGraph.Tensor<FloatType>($0.1)
+          let shape = rotary.shape
+          let frames = originalShape[0] / shape[0]
+          let height =
+            originalShape[1]
+            - (version == .minimaxH3
+              ? MiniMaxH3AudioHeight(videoLatentFrames: frames, latentWidth: originalShape[2]) : 0)
+          let width = originalShape[2]
+          let prefixLength = shape[1] - frames * (height / 2) * (width / 2)
+          var videoRotary = rotary[0..<shape[0], prefixLength..<shape[1], 0..<1, 0..<128]
+            .copied().reshaped(
+              format: .NHWC, shape: [shape[0], frames, height / 2, width / 2, 128])
+          videoRotary = videoRotary[
+            0..<shape[0], 0..<frames, (inputStartYPad / 2)..<(inputEndYPad / 2),
+            (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<128
+          ].copied()
+          let videoLength =
+            frames * ((inputEndYPad - inputStartYPad) / 2)
+            * ((inputEndXPad - inputStartXPad) / 2)
+          videoRotary = videoRotary.reshaped(.NHWC(shape[0], videoLength, 1, 128))
+          if modifier == .fl2va && referenceImageCount > 0 {
+            let frameLength = height / 2 * (width / 2)
+            let conditionEnd = tokenLengthParam + referenceImageCount * frameLength
+            let conditionRotary = (0..<referenceImageCount).map { index in
+              rotary[
+                0..<shape[0],
+                (tokenLengthParam + index * frameLength)..<(tokenLengthParam + (index + 1) * frameLength),
+                0..<1, 0..<128
+              ].copied().reshaped(.NHWC(shape[0], height / 2, width / 2, 128))[
+                0..<shape[0], (inputStartYPad / 2)..<(inputEndYPad / 2),
+                (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<128
+              ].copied().reshaped(.NHWC(shape[0], videoLength / frames, 1, 128))
+            }
+            return Concat(axis: 1)(
+              inputs: rotary[0..<shape[0], 0..<tokenLengthParam, 0..<1, 0..<128].copied(),
+              conditionRotary + [
+                rotary[0..<shape[0], conditionEnd..<prefixLength, 0..<1, 0..<128].copied(),
+                videoRotary,
+              ])[0]
+          }
+          return Functional.concat(
+            axis: 1, rotary[0..<shape[0], 0..<prefixLength, 0..<1, 0..<128].copied(),
+            videoRotary)
+        }
+        if modifier == .fl2va && (2..<(2 + referenceImageCount)).contains($0.0) {
+          return DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<1, (inputStartYPad / 2)..<(inputEndYPad / 2),
+            (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<$0.1.shape[3]
+          ].copied()
+        }
+        return $0.1
+      case .mossImage:
+        // The rotary embedding has one row per prompt, image tokens followed by text tokens.
+        if $0.0 == 0 {
+          let shape = $0.1.shape
+          let imageLength = (originalShape[1] / 2) * (originalShape[2] / 2)
+          let tokenLength = shape[1] - imageLength
+          let graph = $0.1.graph
+          let imageEncoding = DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<shape[0], 0..<imageLength, 0..<shape[2], 0..<shape[3]
+          ].copied().reshaped(
+            .NHWC(shape[0], originalShape[1] / 2, originalShape[2] / 2, shape[3]))
+          let tokenEncoding = DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<shape[0], imageLength..<shape[1], 0..<shape[2], 0..<shape[3]
+          ].copied()
+          let h = inputEndYPad / 2 - inputStartYPad / 2
+          let w = inputEndXPad / 2 - inputStartXPad / 2
+          let sliceEncoding = imageEncoding[
+            0..<shape[0], (inputStartYPad / 2)..<(inputEndYPad / 2),
+            (inputStartXPad / 2)..<(inputEndXPad / 2), 0..<shape[3]
+          ].copied().reshaped(.NHWC(shape[0], h * w, 1, shape[3]))
+          var finalEncoding = graph.variable(
+            $0.1.kind, .NHWC(shape[0], h * w + tokenLength, 1, shape[3]), of: FloatType.self)
+          finalEncoding[0..<shape[0], 0..<(h * w), 0..<1, 0..<shape[3]] = sliceEncoding
+          finalEncoding[0..<shape[0], (h * w)..<(h * w + tokenLength), 0..<1, 0..<shape[3]] =
+            tokenEncoding
+          return finalEncoding
+        }
       }
       let shape = $0.1.shape
       guard shape.count == 4 else { return $0.1 }
@@ -2944,7 +3466,7 @@ extension UNetFromNNC {
 
   private func compile(
     _ unet: ModelBuilderOrModel, unconditionalUNet: ModelBuilderOrModel?, tokenLengthUncond: Int,
-    tokenLengthCond: Int, isCfgEnabled: Bool, referenceImageCount: Int,
+    tokenLengthCond: Int, isCfgEnabled: Bool, referenceImageCount: Int, referenceAudioCount: Int,
     inputs: [DynamicGraph.AnyTensor]
   ) {
     switch version {
@@ -3304,7 +3826,7 @@ extension UNetFromNNC {
         unet.compile(inputs: inputs)
         return
       }
-      let kvStartIndex = 2 + CosmosFixedTimeConditionCount
+      let kvStartIndex = 2 + CosmosFixedTimeConditionCount(layers: 28)
       let inputs: [DynamicGraph.AnyTensor] = inputs.enumerated().compactMap {
         let shape = $0.1.shape
         if $0.0 == 0 {
@@ -3385,12 +3907,144 @@ extension UNetFromNNC {
             }
           })
       return
+    case .flux3_5b:
+      guard isCfgEnabled else {
+        unet.compile(inputs: inputs)
+        return
+      }
+      // Text condition is followed by 3 chunks per modulation and 2 final chunks.
+      let contextIndex = inputs.count - (referenceImageCount > 0 ? 21 : 15)
+      let inputs: [DynamicGraph.AnyTensor] = inputs.enumerated().map {
+        let shape = $0.1.shape
+        switch $0.0 {
+        case 0:
+          return DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+        case 2 where referenceImageCount > 0:
+          return DynamicGraph.Tensor<FloatType>($0.1)[
+            0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2]]
+        case contextIndex:
+          return DynamicGraph.Tensor<Float>($0.1)[
+            0..<(shape[0] / 2), 0..<max(tokenLengthUncond, tokenLengthCond), 0..<shape[2]]
+        default:
+          return $0.1
+        }
+      }
+      unet.compile(inputs: inputs)
+      return
+    case .cosmos2_5_2_9b:
+      guard isCfgEnabled else {
+        unet.compile(inputs: inputs)
+        return
+      }
+      let layers = version == .cosmos2_5_2_9b ? 40 : 28
+      let kvStartIndex = 2 + CosmosFixedTimeConditionCount(layers: layers)
+      let inputs: [DynamicGraph.AnyTensor] = inputs.enumerated().compactMap {
+        let shape = $0.1.shape
+        if $0.0 == 0 {
+          let value = DynamicGraph.Tensor<FloatType>($0.1)
+          return value[0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied()
+        } else if $0.0 < kvStartIndex {
+          return $0.1
+        } else {
+          return (($0.0 - kvStartIndex) % 2 == 0) ? $0.1 : nil
+        }
+      }
+      unet.compile(inputs: inputs)
+      return
+    case .minimaxH3:
+      let fixedConditionCount =
+        50 * (18 + (referenceImageCount > 0 ? 6 : 0) + (referenceAudioCount > 0 ? 6 : 0)) + 4
+      precondition(
+        inputs.count == fixedConditionCount + 3 + referenceImageCount + referenceAudioCount)
+      let firstInput = DynamicGraph.Tensor<FloatType>(inputs[0])
+      let shape = firstInput.shape
+      precondition(shape[3] == MiniMaxH3Configuration.videoChannels)
+      let videoLatentFrames = shape[0] / (isCfgEnabled ? 2 : 1)
+      let audioHeight = MiniMaxH3AudioHeight(
+        videoLatentFrames: videoLatentFrames, latentWidth: shape[2])
+      let frames =
+        videoLatentFrames == 1 ? 1 : (videoLatentFrames - 2) / 5 * 17 + 5
+      let audioRows =
+        2
+        * Int(
+          (Double(frames) / Double(MiniMaxH3Configuration.framesPerSecond) * 40).rounded())
+      let videoHeight = shape[1] - audioHeight
+      let video = firstInput[
+        0..<videoLatentFrames, 0..<videoHeight, 0..<shape[2],
+        0..<MiniMaxH3Configuration.videoChannels
+      ].copied()
+      let audioCapacity =
+        videoLatentFrames * audioHeight * shape[2] * MiniMaxH3Configuration.videoChannels
+        / MiniMaxH3Configuration.audioChannels
+      let audio = firstInput[
+        0..<videoLatentFrames, videoHeight..<shape[1], 0..<shape[2],
+        0..<MiniMaxH3Configuration.videoChannels
+      ].copied().reshaped(.WC(audioCapacity, MiniMaxH3Configuration.audioChannels))[
+        0..<audioRows, 0..<MiniMaxH3Configuration.audioChannels
+      ].copied().reshaped(.HWC(1, audioRows, MiniMaxH3Configuration.audioChannels))
+      let text = DynamicGraph.Tensor<Float>(inputs[1])
+      let rotary = DynamicGraph.Tensor<FloatType>(inputs[2])
+      let modelInputs: [DynamicGraph.AnyTensor] =
+        [
+          video, audio,
+          text[0..<1, 0..<text.shape[1], 0..<text.shape[2]].copied(),
+          rotary[0..<1, 0..<rotary.shape[1], 0..<1, 0..<128].copied(),
+        ]
+        + inputs[3...]
+      if let teaCache {
+        teaCache.compile(model: unet, inputs: modelInputs)
+      } else {
+        unet.compile(inputs: modelInputs)
+      }
+      return
+    case .mossImage:
+      let x = DynamicGraph.Tensor<FloatType>(inputs[0])
+      let shape = x.shape
+      let rot = DynamicGraph.Tensor<FloatType>(inputs[1])
+      let rotShape = rot.shape
+      let context = DynamicGraph.Tensor<Float>(inputs[2])
+      let contextShape = context.shape
+      // Compile with the longest prompt, which has its own row in the rotary embedding. The
+      // skippable blocks take the same rotary embedding as the other blocks.
+      let (index, tokenLength) =
+        isCfgEnabled && tokenLengthUncond > tokenLengthCond
+        ? (0, tokenLengthUncond) : (rotShape[0] - 1, tokenLengthCond)
+      let batchSize = isCfgEnabled ? shape[0] / 2 : shape[0]
+      let imageLength = (shape[1] / 2) * (shape[2] / 2)
+      let branchRot = rot[
+        index..<(index + 1), 0..<(imageLength + tokenLength), 0..<1, 0..<rotShape[3]
+      ].copied()
+      let compileInputs: [DynamicGraph.AnyTensor] =
+        [
+          x[0..<batchSize, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied(), branchRot,
+          context[0..<batchSize, 0..<tokenLength, 0..<contextShape[2]].copied(),
+        ] + inputs[3...] + [branchRot]
+      unet.compile(inputs: compileInputs)
+      return
+    case .minimaxH3Image:
+      let fixedConditionCount = 50 * (12 + (referenceImageCount > 0 ? 6 : 0)) + 2
+      precondition(inputs.count == fixedConditionCount + 3 + referenceImageCount)
+      let firstInput = DynamicGraph.Tensor<FloatType>(inputs[0])
+      let shape = firstInput.shape
+      let latentFrames = shape[0] / (isCfgEnabled ? 2 : 1)
+      let text = DynamicGraph.Tensor<Float>(inputs[1])
+      let rotary = DynamicGraph.Tensor<FloatType>(inputs[2])
+      unet.compile(
+        inputs: [
+          firstInput[0..<latentFrames, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied(),
+          text[0..<1, 0..<text.shape[1], 0..<text.shape[2]].copied(),
+          rotary[0..<1, 0..<rotary.shape[1], 0..<1, 0..<128].copied(),
+        ] + inputs[3...])
+      return
     }
     unet.compile(inputs: inputs)
   }
 
   private func callAsFunction(
-    referenceImageCount: Int, step: Int, timestep: Float = 0, index: Int,
+    referenceImageCount: Int, referenceAudioCount: Int, step: Int,
+    timestep: (now: Float, next: Float),
+    audioShiftRatio: Float, index: Int,
     tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool,
     inputs firstInput: DynamicGraph.Tensor<FloatType>,
     _ restInputs: [DynamicGraph.AnyTensor]
@@ -3407,7 +4061,7 @@ extension UNetFromNNC {
         if shouldUseCache,
           let result = teaCache!(model: unet, inputs: firstInput, restInputs, marker: index)
         {
-          et = result
+          et = result[0].as(of: FloatType.self)
         } else {
           let result = unet(
             inputs: firstInput, restInputs
@@ -3455,7 +4109,7 @@ extension UNetFromNNC {
         if shouldUseCacheCond,
           let result = teaCache!(model: unet, inputs: xCond, otherConds, marker: index * 2)
         {
-          etCond = result
+          etCond = result[0].as(of: FloatType.self)
         } else {
           let result = unet(inputs: xCond, otherConds)
           etCond = result[0].as(of: FloatType.self)
@@ -3494,7 +4148,7 @@ extension UNetFromNNC {
         if shouldUseCacheUncond,
           let result = teaCache!(model: unet, inputs: xUncond, otherUnconds, marker: index * 2 + 1)
         {
-          etUncond = result
+          etUncond = result[0].as(of: FloatType.self)
         } else {
           let result = unet(inputs: xUncond, otherUnconds)
           etUncond = result[0].as(of: FloatType.self)
@@ -3530,7 +4184,7 @@ extension UNetFromNNC {
         if shouldUseCacheUncond,
           let result = teaCache!(model: unet, inputs: xUncond, otherUnconds, marker: index * 2 + 1)
         {
-          etUncond = result
+          etUncond = result[0].as(of: FloatType.self)
         } else {
           let result = unet(inputs: xUncond, otherUnconds)
           etUncond = result[0].as(of: FloatType.self)
@@ -3571,7 +4225,7 @@ extension UNetFromNNC {
         if shouldUseCacheCond,
           let result = teaCache!(model: unet, inputs: xCond, otherConds, marker: index * 2)
         {
-          etCond = result
+          etCond = result[0].as(of: FloatType.self)
         } else {
           let result = unet(inputs: xCond, otherConds)
           etCond = result[0].as(of: FloatType.self)
@@ -3622,10 +4276,10 @@ extension UNetFromNNC {
       } else {
         et = modelEt
       }
-      if let cleanCondLatents = cleanCondLatents, condFrames > 0, timestep > 0 {
+      if let cleanCondLatents = cleanCondLatents, condFrames > 0, timestep.now > 0 {
         // Steer the sampler's cond prefix exactly onto clean latents: with rectified flow,
         // v = (x_t - x_0) / sigma is the straight-line velocity whose Euler updates land on x_0.
-        let sigma = timestep / 1_000
+        let sigma = timestep.now / 1_000
         et[0..<condFrames, 0..<shape[1], 0..<shape[2], 0..<shape[3]] = Functional.add(
           left: firstInput[0..<condFrames, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied(),
           right: cleanCondLatents[0..<condFrames, 0..<shape[1], 0..<shape[2], 0..<shape[3]]
@@ -3643,7 +4297,7 @@ extension UNetFromNNC {
         if shouldUseCache,
           let result = teaCache!(model: unet, inputs: firstInput, restInputs, marker: index * 2)
         {
-          et = result
+          et = result[0].as(of: FloatType.self)
         } else {
           let result = unet(
             inputs: firstInput, restInputs
@@ -3701,7 +4355,7 @@ extension UNetFromNNC {
       if shouldUseCache,
         let uncond = teaCache!(model: unet, inputs: xUncond, restInputsUncond, marker: index * 2)
       {
-        etUncond = uncond
+        etUncond = uncond[0].as(of: FloatType.self)
       } else {
         let result = unet(
           inputs: xUncond, restInputsUncond
@@ -3744,7 +4398,7 @@ extension UNetFromNNC {
       if shouldUseCache,
         let cond = teaCache!(model: unet, inputs: xCond, restInputsCond, marker: index * 2 + 1)
       {
-        etCond = cond
+        etCond = cond[0].as(of: FloatType.self)
       } else {
         let result = unet(
           inputs: xCond, restInputsCond
@@ -4108,7 +4762,7 @@ extension UNetFromNNC {
           if shouldUseCache,
             let result = teaCache(model: unet, inputs: firstInput, restInputs, marker: index)
           {
-            et = result
+            et = result[0].as(of: FloatType.self)
           } else {
             let result = unet(
               inputs: firstInput, restInputs
@@ -4138,7 +4792,7 @@ extension UNetFromNNC {
           if shouldUseCache,
             let result = teaCache(model: unet, inputs: x0, others, marker: index * batchSize + i)
           {
-            et0 = result
+            et0 = result[0].as(of: FloatType.self)
           } else {
             let result = unet(
               inputs: x0, others
@@ -4272,7 +4926,7 @@ extension UNetFromNNC {
           if shouldUseCache,
             let result = teaCache(model: unet, inputs: firstInput, restInputs, marker: index)
           {
-            et = result
+            et = result[0].as(of: FloatType.self)
           } else {
             let result = unet(
               inputs: firstInput, Array(restInputs[0..<50]) + Array(restInputs[51...]))
@@ -4303,7 +4957,7 @@ extension UNetFromNNC {
             let result = teaCache(
               model: unet, inputs: firstInput, restInputs, marker: index * batchSize + i)
           {
-            et0 = result
+            et0 = result[0].as(of: FloatType.self)
           } else {
             let result = unet(inputs: x0, Array(others[0..<50]) + Array(others[51...]))
             et0 = result[0].as(of: FloatType.self)
@@ -4554,7 +5208,7 @@ extension UNetFromNNC {
         return et
       }
       let shape = firstInput.shape
-      let kvStartIndex = 1 + CosmosFixedTimeConditionCount
+      let kvStartIndex = 1 + CosmosFixedTimeConditionCount(layers: 28)
       let xUncond = firstInput[0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]]
         .copied()
       let uncondInputs: [DynamicGraph.AnyTensor] = restInputs.enumerated().compactMap {
@@ -4913,11 +5567,321 @@ extension UNetFromNNC {
       return Functional.concat(axis: 0, etUncond, etCond)
     case .hiDreamO1:
       let predicted = unet(inputs: firstInput, restInputs)[0].as(of: FloatType.self)
-      let reciprocalSigma: Float = 1 / max(timestep / 1000, 1e-6)
+      let reciprocalSigma: Float = 1 / max(timestep.now / 1000, 1e-6)
       return (firstInput - predicted) * reciprocalSigma
     case .auraflow, .kandinsky21, .pixart, .sd3, .sd3Large, .sdxlBase, .sdxlRefiner,
       .ssd1b, .svdI2v, .v1, .v2, .wurstchenStageB, .wurstchenStageC:
       break
+    case .flux3_5b:
+      guard isCfgEnabled else {
+        return unet(inputs: firstInput, restInputs)[0].as(of: FloatType.self)
+      }
+      let shape = firstInput.shape
+      // Text condition is followed by 3 chunks per modulation and 2 final chunks.
+      let contextIndex = restInputs.count - (referenceImageCount > 0 ? 21 : 15)
+      func run(_ range: Range<Int>, tokenLength: Int) -> DynamicGraph.Tensor<FloatType> {
+        let x = firstInput[range, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied()
+        let others: [DynamicGraph.AnyTensor] = restInputs.enumerated().map {
+          let shape = $0.1.shape
+          switch $0.0 {
+          case 1 where referenceImageCount > 0:
+            return DynamicGraph.Tensor<FloatType>($0.1)[range, 0..<shape[1], 0..<shape[2]]
+              .copied()
+          case contextIndex:
+            return DynamicGraph.Tensor<Float>($0.1)[range, 0..<tokenLength, 0..<shape[2]]
+              .copied()
+          default:
+            return $0.1
+          }
+        }
+        return unet(inputs: x, others)[0].as(of: FloatType.self)
+      }
+      let etUncond: DynamicGraph.Tensor<FloatType>
+      let etCond: DynamicGraph.Tensor<FloatType>
+      if tokenLengthCond > tokenLengthUncond {
+        // This if-clause is useful because we compiled the graph with longest token, so later we don't need to trigger the automatic re-compilation.
+        etCond = run((shape[0] / 2)..<shape[0], tokenLength: tokenLengthCond)
+        etCond.graph.joined()  // Wait for the result to be fully populated. Seems otherwise I can have Metal error for very large executions.
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etCond, etCond)
+        }
+        etUncond = run(0..<(shape[0] / 2), tokenLength: tokenLengthUncond)
+      } else {
+        etUncond = run(0..<(shape[0] / 2), tokenLength: tokenLengthUncond)
+        etUncond.graph.joined()  // Wait for the result to be fully populated. Seems otherwise I can have Metal error for very large executions.
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etUncond, etUncond)
+        }
+        etCond = run((shape[0] / 2)..<shape[0], tokenLength: tokenLengthCond)
+      }
+      return Functional.concat(axis: 0, etUncond, etCond)
+    case .cosmos2_5_2_9b:
+      guard isCfgEnabled else {
+        let et = unet(inputs: firstInput, restInputs)[0].as(of: FloatType.self)
+        return et
+      }
+      let shape = firstInput.shape
+      let layers = version == .cosmos2_5_2_9b ? 40 : 28
+      let kvStartIndex = 1 + CosmosFixedTimeConditionCount(layers: layers)
+      let xUncond = firstInput[0..<(shape[0] / 2), 0..<shape[1], 0..<shape[2], 0..<shape[3]]
+        .copied()
+      let uncondInputs: [DynamicGraph.AnyTensor] = restInputs.enumerated().compactMap {
+        if $0.0 < kvStartIndex {
+          return $0.1
+        } else {
+          return (($0.0 - kvStartIndex) % 2 == 0) ? $0.1 : nil
+        }
+      }
+      let etUncond = unet(inputs: xUncond, uncondInputs)[0].as(of: FloatType.self)
+      etUncond.graph.joined()
+      guard !isCancelled.load(ordering: .acquiring) else {
+        return Functional.concat(axis: 0, etUncond, etUncond)
+      }
+      let xCond = firstInput[
+        (shape[0] / 2)..<shape[0], 0..<shape[1], 0..<shape[2], 0..<shape[3]
+      ].copied()
+      let condInputs: [DynamicGraph.AnyTensor] = restInputs.enumerated().compactMap {
+        if $0.0 < kvStartIndex {
+          return $0.1
+        } else {
+          return (($0.0 - kvStartIndex) % 2 == 1) ? $0.1 : nil
+        }
+      }
+      let etCond = unet(inputs: xCond, condInputs)[0].as(of: FloatType.self)
+      return Functional.concat(axis: 0, etUncond, etCond)
+    case .minimaxH3:
+      let fixedConditionCount =
+        50 * (18 + (referenceImageCount > 0 ? 6 : 0) + (referenceAudioCount > 0 ? 6 : 0)) + 4
+      precondition(
+        restInputs.count == fixedConditionCount + 2 + referenceImageCount + referenceAudioCount)
+      let graph = firstInput.graph
+      let eligibleForApproximation = usesSolAttention && step >= solAttentionStart
+      // The RF schedule repeats alpha = 1 at the clean endpoint. The reference stops before this
+      // zero-delta evaluation, and evaluating H3 at timestep zero can produce non-finite FP16 values.
+      guard timestep.now > 0 else {
+        let velocity = graph.variable(like: firstInput)
+        velocity.full(0)
+        return velocity
+      }
+      let shape = firstInput.shape
+      precondition(shape[3] == MiniMaxH3Configuration.videoChannels)
+      let videoLatentFrames = shape[0] / (isCfgEnabled ? 2 : 1)
+      let audioHeight = MiniMaxH3AudioHeight(
+        videoLatentFrames: videoLatentFrames, latentWidth: shape[2])
+      let frames =
+        videoLatentFrames == 1 ? 1 : (videoLatentFrames - 2) / 5 * 17 + 5
+      let audioRows =
+        2
+        * Int(
+          (Double(frames) / Double(MiniMaxH3Configuration.framesPerSecond) * 40).rounded())
+      let videoHeight = shape[1] - audioHeight
+      let audioCapacity =
+        videoLatentFrames * audioHeight * shape[2] * MiniMaxH3Configuration.videoChannels
+        / MiniMaxH3Configuration.audioChannels
+      let videoSigma = timestep.now / 1_000
+      let nextVideoSigma = timestep.next / 1_000
+      let videoDelta = videoSigma - nextVideoSigma
+      let audioScale =
+        videoDelta > 0
+        ? (MiniMaxH3AudioSigma(forVideoSigma: videoSigma, audioShiftRatio: audioShiftRatio)
+          - MiniMaxH3AudioSigma(forVideoSigma: nextVideoSigma, audioShiftRatio: audioShiftRatio))
+          / videoDelta : 0
+      let text = DynamicGraph.Tensor<Float>(restInputs[0])
+      let rotary = DynamicGraph.Tensor<FloatType>(restInputs[1])
+      let textLength = isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond
+      var velocity = graph.variable(like: firstInput)
+      // Compile and evaluate the longest text branch first, like the other video models.
+      for branch in (isCfgEnabled ? (tokenLengthCond > tokenLengthUncond ? [1, 0] : [0, 1]) : [0]) {
+        let frameRange = (branch * videoLatentFrames)..<((branch + 1) * videoLatentFrames)
+        let video = firstInput[
+          frameRange, 0..<videoHeight, 0..<shape[2], 0..<MiniMaxH3Configuration.videoChannels
+        ].copied()
+        let audio = firstInput[
+          frameRange, videoHeight..<shape[1], 0..<shape[2],
+          0..<MiniMaxH3Configuration.videoChannels
+        ].copied().reshaped(.WC(audioCapacity, MiniMaxH3Configuration.audioChannels))[
+          0..<audioRows, 0..<MiniMaxH3Configuration.audioChannels
+        ].copied().reshaped(.HWC(1, audioRows, MiniMaxH3Configuration.audioChannels))
+        let length = isCfgEnabled && branch == 0 ? tokenLengthUncond : tokenLengthCond
+        let branchText: DynamicGraph.Tensor<Float>
+        if length < textLength && text.shape[1] > textLength {
+          branchText = Functional.concat(
+            axis: 1, text[branch..<(branch + 1), 0..<length, 0..<text.shape[2]].copied(),
+            text[branch..<(branch + 1), textLength..<text.shape[1], 0..<text.shape[2]].copied())
+        } else {
+          branchText = text[
+            branch..<(branch + 1), 0..<(length + text.shape[1] - textLength), 0..<text.shape[2]
+          ].copied()
+        }
+        let branchRotary = Functional.concat(
+          axis: 1,
+          rotary[branch..<(branch + 1), 0..<length, 0..<1, 0..<128].copied(),
+          rotary[
+            branch..<(branch + 1), textLength..<rotary.shape[1], 0..<1, 0..<128
+          ].copied())
+        let modelInputs: [DynamicGraph.AnyTensor] =
+          [video, audio, branchText, branchRotary] + restInputs[2...]
+        let result: [DynamicGraph.AnyTensor]
+        if let teaCache {
+          let firstInputs = Array(
+            modelInputs.prefix(
+              4 + referenceImageCount + referenceAudioCount + 18 + (referenceImageCount > 0 ? 6 : 0)
+                + (referenceAudioCount > 0 ? 6 : 0)))
+          let firstOutput = teaCache.infer(inputs: firstInputs)
+          let hiddenState = firstOutput[0]
+          let firstBlock = firstOutput[1].as(of: Float.self)
+          let channels = firstBlock.shape[2]
+          let videoLength = videoLatentFrames * videoHeight / 2 * (shape[2] / 2)
+          let videoStart = branchRotary.shape[1] - videoLength
+          let visionLength = text.shape[1] - textLength
+          let audioStart = videoStart - visionLength - audioRows
+          let signals: [DynamicGraph.AnyTensor] = [
+            firstBlock[0..<1, audioStart..<(audioStart + audioRows), 0..<channels].copied(),
+            firstBlock[0..<1, videoStart..<(videoStart + videoLength), 0..<channels].copied(),
+          ]
+          let marker = index * (isCfgEnabled ? 2 : 1) + branch
+          let tailInputs = [modelInputs[3]] + modelInputs.dropFirst(firstInputs.count)
+          if usesSolAttention && step == solAttentionStart {
+            unet.compile(true, inputs: [hiddenState] + tailInputs)
+          }
+          let shouldUseCache = teaCache.shouldUseCacheForTimeEmbedding(
+            signals, model: unet, step: step, marker: marker, of: Float.self)
+          if shouldUseCache,
+            let cached = teaCache(model: unet, inputs: hiddenState, tailInputs, marker: marker)
+          {
+            result = cached
+          } else {
+            result = unet(eligibleForApproximation, inputs: hiddenState, tailInputs)
+            teaCache.cache(outputs: result, marker: marker)
+          }
+        } else {
+          if usesSolAttention && step == solAttentionStart {
+            unet.compile(true, inputs: modelInputs)
+          }
+          result = unet(eligibleForApproximation, inputs: video, Array(modelInputs.dropFirst()))
+        }
+        let videoVelocity = DynamicGraph.Tensor<FloatType>(from: result[0])
+        let audioVelocity = DynamicGraph.Tensor<FloatType>(from: result[1]) * audioScale
+        var packedAudio = graph.variable(
+          .GPU(0), .WC(audioCapacity, MiniMaxH3Configuration.audioChannels), of: FloatType.self)
+        packedAudio.full(0)
+        packedAudio[0..<audioRows, 0..<MiniMaxH3Configuration.audioChannels] =
+          audioVelocity.reshaped(.WC(audioRows, MiniMaxH3Configuration.audioChannels))
+        let packedVelocity = Functional.concat(
+          axis: 1, videoVelocity,
+          packedAudio.reshaped(
+            .NHWC(videoLatentFrames, audioHeight, shape[2], MiniMaxH3Configuration.videoChannels)))
+        guard isCfgEnabled else { return packedVelocity }
+        velocity[frameRange, 0..<shape[1], 0..<shape[2], 0..<shape[3]] = packedVelocity
+        graph.joined()
+        guard !isCancelled.load(ordering: .acquiring) else { break }
+      }
+      return velocity
+    case .mossImage:
+      let shape = firstInput.shape
+      let rot = DynamicGraph.Tensor<FloatType>(restInputs[0])
+      let rotShape = rot.shape
+      let context = DynamicGraph.Tensor<Float>(restInputs[1])
+      let contextShape = context.shape
+      let imageLength = (shape[1] / 2) * (shape[2] / 2)
+      // Each prompt runs at its own length with its own row of the rotary embedding. The negative
+      // branch skips block 22 by giving it 0-length rotary embeddings.
+      func run(_ range: Range<Int>, index: Int, tokenLength: Int, skipsLayers: Bool)
+        -> DynamicGraph.Tensor<FloatType>
+      {
+        let x = firstInput[range, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied()
+        let branchRot = rot[
+          index..<(index + 1), 0..<(imageLength + tokenLength), 0..<1, 0..<rotShape[3]
+        ].copied()
+        let skippableRot =
+          skipsLayers
+          ? firstInput.graph.variable(.GPU(0), format: .NHWC, shape: [0], of: FloatType.self)
+          : branchRot
+        let others: [DynamicGraph.AnyTensor] =
+          [branchRot, context[range, 0..<tokenLength, 0..<contextShape[2]].copied()]
+          + restInputs[2...] + [skippableRot]
+        return unet(inputs: x, others)[0].as(of: FloatType.self)
+      }
+      guard isCfgEnabled else {
+        return run(0..<shape[0], index: 0, tokenLength: tokenLengthCond, skipsLayers: false)
+      }
+      let etUncond: DynamicGraph.Tensor<FloatType>
+      let etCond: DynamicGraph.Tensor<FloatType>
+      if tokenLengthCond >= tokenLengthUncond {
+        // We compiled the graph with the conditional branch, run it first to avoid re-compilation.
+        etCond = run(
+          (shape[0] / 2)..<shape[0], index: 1, tokenLength: tokenLengthCond, skipsLayers: false)
+        etCond.graph.joined()  // Wait for the result to be fully populated. Seems otherwise I can have Metal error for very large executions.
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etCond, etCond)
+        }
+        etUncond = run(
+          0..<(shape[0] / 2), index: 0, tokenLength: tokenLengthUncond, skipsLayers: true)
+      } else {
+        etUncond = run(
+          0..<(shape[0] / 2), index: 0, tokenLength: tokenLengthUncond, skipsLayers: true)
+        etUncond.graph.joined()  // Wait for the result to be fully populated. Seems otherwise I can have Metal error for very large executions.
+        guard !isCancelled.load(ordering: .acquiring) else {
+          return Functional.concat(axis: 0, etUncond, etUncond)
+        }
+        etCond = run(
+          (shape[0] / 2)..<shape[0], index: 1, tokenLength: tokenLengthCond, skipsLayers: false)
+      }
+      return Functional.concat(axis: 0, etUncond, etCond)
+    case .minimaxH3Image:
+      let fixedConditionCount = 50 * (12 + (referenceImageCount > 0 ? 6 : 0)) + 2
+      precondition(restInputs.count == fixedConditionCount + 2 + referenceImageCount)
+      let graph = firstInput.graph
+      guard timestep.now > 0 else {
+        let velocity = graph.variable(like: firstInput)
+        velocity.full(0)
+        return velocity
+      }
+      // Each distilled step has its own output head. Use the one whose sigma is closest.
+      let sigma = Double(timestep.now / 1_000)
+      let headSigmas = MiniMaxH3Configuration.imageHeadSigmas
+      let head = headSigmas.indices.min {
+        abs(headSigmas[$0] - sigma) < abs(headSigmas[$1] - sigma)
+      }!
+      let shape = firstInput.shape
+      let latentFrames = shape[0] / (isCfgEnabled ? 2 : 1)
+      let text = DynamicGraph.Tensor<Float>(restInputs[0])
+      let rotary = DynamicGraph.Tensor<FloatType>(restInputs[1])
+      let textLength = isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond
+      var velocity = graph.variable(like: firstInput)
+      for branch in (isCfgEnabled ? (tokenLengthCond > tokenLengthUncond ? [1, 0] : [0, 1]) : [0]) {
+        let frameRange = (branch * latentFrames)..<((branch + 1) * latentFrames)
+        let length = isCfgEnabled && branch == 0 ? tokenLengthUncond : tokenLengthCond
+        let branchText: DynamicGraph.Tensor<Float>
+        if length < textLength && text.shape[1] > textLength {
+          branchText = Functional.concat(
+            axis: 1, text[branch..<(branch + 1), 0..<length, 0..<text.shape[2]].copied(),
+            text[branch..<(branch + 1), textLength..<text.shape[1], 0..<text.shape[2]].copied())
+        } else {
+          branchText = text[
+            branch..<(branch + 1), 0..<(length + text.shape[1] - textLength), 0..<text.shape[2]
+          ].copied()
+        }
+        let branchRotary = Functional.concat(
+          axis: 1,
+          rotary[branch..<(branch + 1), 0..<length, 0..<1, 0..<128].copied(),
+          rotary[
+            branch..<(branch + 1), textLength..<rotary.shape[1], 0..<1, 0..<128
+          ].copied())
+        let result = unet(
+          inputs: firstInput[frameRange, 0..<shape[1], 0..<shape[2], 0..<shape[3]].copied(),
+          [branchText, branchRotary] + restInputs[2...])
+        // The heads are stacked step-major along the frame axis.
+        let et = DynamicGraph.Tensor<FloatType>(from: result[0])[
+          (head * latentFrames)..<((head + 1) * latentFrames), 0..<shape[1], 0..<shape[2],
+          0..<shape[3]
+        ].copied()
+        guard isCfgEnabled else { return et }
+        velocity[frameRange, 0..<shape[1], 0..<shape[2], 0..<shape[3]] = et
+        graph.joined()
+        guard !isCancelled.load(ordering: .acquiring) else { break }
+      }
+      return velocity
     }
     return unet(inputs: firstInput, restInputs)[0].as(of: FloatType.self)
   }
@@ -4933,6 +5897,16 @@ extension UNetFromNNC {
       return (0, 0)
     case .ltx2, .ltx2_3:
       return LTX2ExtractAudioFramesAndHeight(shape)
+    case .flux3_5b, .cosmos2_5_2_9b, .mossImage, .minimaxH3Image:
+      return (0, 0)
+    case .minimaxH3:
+      let height = MiniMaxH3AudioHeight(videoLatentFrames: shape[0], latentWidth: shape[2])
+      let frames = shape[0] == 1 ? 1 : (shape[0] - 2) / 5 * 17 + 5
+      let rows =
+        2
+        * Int(
+          (Double(frames) / Double(MiniMaxH3Configuration.framesPerSecond) * 40).rounded())
+      return ((rows * 32 + 23) / 24, height)
     }
   }
 
@@ -4947,7 +5921,10 @@ extension UNetFromNNC {
       injectedControls: [DynamicGraph.Tensor<FloatType>],
       injectedT2IAdapters: [DynamicGraph.Tensor<FloatType>],
       injectedAttentionKVs: [DynamicGraph.Tensor<FloatType>]
-    ), referenceImageCount: Int, step: Int, timestep: Float, tokenLengthUncond: Int,
+    ), referenceImageCount: Int, referenceAudioCount: Int, step: Int,
+    timestep: (now: Float, next: Float),
+    audioShiftRatio: Float,
+    tokenLengthUncond: Int,
     tokenLengthCond: Int,
     isCfgEnabled: Bool, audioFrames: Int, audioHeight: Int,
     controlNets: inout [Model?]
@@ -4990,11 +5967,13 @@ extension UNetFromNNC {
     let inputs = sliceInputs(
       inputs + injectedControls + injectedT2IAdapters, originalShape: shape, xyTiles: xyTiles,
       index: index, inputStartYPad: inputStartYPad,
-      inputEndYPad: inputEndYPad, inputStartXPad: inputStartXPad, inputEndXPad: inputEndXPad,
-      modifier: modifier, referenceImageCount: referenceImageCount)
+      inputEndYPad: inputEndYPad, inputStartXPad: inputEndXPad, inputEndXPad: inputEndXPad,
+      modifier: modifier, referenceImageCount: referenceImageCount,
+      referenceAudioCount: referenceAudioCount,
+      tokenLength: isCfgEnabled ? max(tokenLengthUncond, tokenLengthCond) : tokenLengthCond)
     return self(
-      referenceImageCount: referenceImageCount,
-      step: step, timestep: timestep, index: index,
+      referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+      step: step, timestep: timestep, audioShiftRatio: audioShiftRatio, index: index,
       tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
       isCfgEnabled: isCfgEnabled, inputs: x, inputs + injectedAttentionKVs)
   }
@@ -5010,7 +5989,10 @@ extension UNetFromNNC {
       injectedControls: [DynamicGraph.Tensor<FloatType>],
       injectedT2IAdapters: [DynamicGraph.Tensor<FloatType>],
       injectedAttentionKVs: [DynamicGraph.Tensor<FloatType>]
-    ), referenceImageCount: Int, step: Int, timestep: Float, tokenLengthUncond: Int,
+    ), referenceImageCount: Int, referenceAudioCount: Int, step: Int,
+    timestep: (now: Float, next: Float),
+    audioShiftRatio: Float,
+    tokenLengthUncond: Int,
     tokenLengthCond: Int,
     isCfgEnabled: Bool,
     controlNets: inout [Model?]
@@ -5022,8 +6004,8 @@ extension UNetFromNNC {
         injectedControlsAndAdapters(
           xT, inputs, 0, 0, 0, 0, &controlNets)
       return self(
-        referenceImageCount: referenceImageCount,
-        step: step, timestep: timestep, index: 0,
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+        step: step, timestep: timestep, audioShiftRatio: audioShiftRatio, index: 0,
         tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
         isCfgEnabled: isCfgEnabled,
         inputs: xT, inputs + injectedControls + injectedT2IAdapters + injectedAttentionKVs)
@@ -5050,6 +6032,10 @@ extension UNetFromNNC {
       tileScaleFactor = 8
     case .hiDreamO1:
       tileScaleFactor = 32
+    case .flux3_5b, .cosmos2_5_2_9b, .mossImage:
+      tileScaleFactor = 8
+    case .minimaxH3, .minimaxH3Image:
+      tileScaleFactor = 4
     }
     let tiledWidth =
       tiledDiffusion.isEnabled
@@ -5087,8 +6073,9 @@ extension UNetFromNNC {
             xyTiles: xTiles * yTiles, index: y * xTiles + x, inputStartYPad: inputStartYPad,
             inputEndYPad: inputEndYPad, inputStartXPad: inputStartXPad, inputEndXPad: inputEndXPad,
             xT: xT, inputs: inputs, injectedControlsAndAdapters: injectedControlsAndAdapters,
-            referenceImageCount: referenceImageCount,
-            step: step, timestep: timestep, tokenLengthUncond: tokenLengthUncond,
+            referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+            step: step, timestep: timestep, audioShiftRatio: audioShiftRatio,
+            tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond,
             isCfgEnabled: isCfgEnabled, audioFrames: audioFrames, audioHeight: audioHeight,
             controlNets: &controlNets))
@@ -5213,7 +6200,7 @@ extension UNetFromNNC {
   }
 
   public func callAsFunction(
-    timestep timestepValue: Float,
+    timestep timestepValue: (now: Float, next: Float), audioShiftRatio: Float,
     inputs xT: DynamicGraph.Tensor<FloatType>, _ timestep: DynamicGraph.Tensor<FloatType>?,
     _ c: [DynamicGraph.AnyTensor], extraProjection: DynamicGraph.Tensor<FloatType>?,
     injectedControlsAndAdapters: (
@@ -5225,7 +6212,8 @@ extension UNetFromNNC {
       injectedT2IAdapters: [DynamicGraph.Tensor<FloatType>],
       injectedAttentionKVs: [NNC.DynamicGraph.Tensor<FloatType>]
     ),
-    injectedIPAdapters: [DynamicGraph.Tensor<FloatType>], referenceImageCount: Int, step: Int,
+    injectedIPAdapters: [DynamicGraph.Tensor<FloatType>], referenceImageCount: Int,
+    referenceAudioCount: Int, step: Int,
     tokenLengthUncond: Int, tokenLengthCond: Int, isCfgEnabled: Bool,
     tiledDiffusion: TiledConfiguration, controlNets: inout [Model?]
   ) -> DynamicGraph.Tensor<FloatType> {
@@ -5237,12 +6225,16 @@ extension UNetFromNNC {
         return tiledDiffuse(
           tiledDiffusion: tiledDiffusion, xT: xT, inputs: [embGPU, c[0]],
           injectedControlsAndAdapters: injectedControlsAndAdapters,
-          referenceImageCount: referenceImageCount, step: step, timestep: timestepValue,
+          referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+          step: step, timestep: timestepValue,
+          audioShiftRatio: audioShiftRatio,
           tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
           isCfgEnabled: isCfgEnabled, controlNets: &controlNets)
       } else {
         return self(
-          referenceImageCount: referenceImageCount, step: step, timestep: timestepValue, index: 0,
+          referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+          step: step, timestep: timestepValue,
+          audioShiftRatio: audioShiftRatio, index: 0,
           tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
           isCfgEnabled: isCfgEnabled, inputs: xT, [embGPU, c[0]])
       }
@@ -5287,9 +6279,11 @@ extension UNetFromNNC {
         c = newC
       case .v2, .sd3, .sd3Large, .pixart, .auraflow, .kandinsky21, .svdI2v, .wurstchenStageC,
         .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1, .hiDreamO1,
-        .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b, .cosmos2_5_2b,
-        .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-        .longcatVideoAvatar1_5:
+        .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b, .flux2_4b,
+        .flux3_5b, .mossImage,
+        .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
+        .ideogram4, .krea2,
+        .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
         fatalError()
       }
     }
@@ -5297,7 +6291,9 @@ extension UNetFromNNC {
       return tiledDiffuse(
         tiledDiffusion: tiledDiffusion, xT: xT, inputs: (timestep.map { [$0] } ?? []) + c,
         injectedControlsAndAdapters: injectedControlsAndAdapters,
-        referenceImageCount: referenceImageCount, step: step, timestep: timestepValue,
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+        step: step, timestep: timestepValue,
+        audioShiftRatio: audioShiftRatio,
         tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
         isCfgEnabled: isCfgEnabled, controlNets: &controlNets)
     } else {
@@ -5306,7 +6302,9 @@ extension UNetFromNNC {
         injectedControlsAndAdapters(
           xT, runtimeInputs, 0, 0, 0, 0, &controlNets)
       return self(
-        referenceImageCount: referenceImageCount, step: step, timestep: timestepValue, index: 0,
+        referenceImageCount: referenceImageCount, referenceAudioCount: referenceAudioCount,
+        step: step, timestep: timestepValue,
+        audioShiftRatio: audioShiftRatio, index: 0,
         tokenLengthUncond: tokenLengthUncond, tokenLengthCond: tokenLengthCond,
         isCfgEnabled: isCfgEnabled, inputs: xT,
         runtimeInputs + injectedControls + injectedT2IAdapters + injectedAttentionKVs)
@@ -5326,6 +6324,8 @@ extension UNetFromNNC {
       .cosmos2_5_2b,
       .ideogram4, .krea2, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b,
       .longcatVideoAvatar1_5:
+      return x
+    case .flux3_5b, .cosmos2_5_2_9b, .minimaxH3, .mossImage, .minimaxH3Image:
       return x
     }
   }

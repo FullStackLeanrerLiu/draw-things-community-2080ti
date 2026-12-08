@@ -57,8 +57,9 @@ extension UNetFixedEncoder {
     case .sdxlBase, .sdxlRefiner, .ssd1b, .svdI2v, .sd3, .sd3Large, .pixart, .auraflow, .flux1,
       .wurstchenStageC, .wurstchenStageB, .hunyuanVideo, .wan21_1_3b, .wan21_14b, .hiDreamI1,
       .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2, .flux2_9b,
-      .flux2_4b, .cosmos2_5_2b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5:
+      .flux2_4b, .flux3_5b, .mossImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .ltx2, .ltx2_3,
+      .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
+      .longcatVideoAvatar1_5, .minimaxH3, .minimaxH3Image:
       return true
     case .v1, .v2, .kandinsky21:
       return false
@@ -204,7 +205,7 @@ extension UNetFixedEncoder {
       .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
       .flux2_9b,
       .flux2_4b, .cosmos2_5_2b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-      .longcatVideoAvatar1_5:
+      .longcatVideoAvatar1_5, .mossImage, .minimaxH3Image, .minimaxH3, .flux3_5b, .cosmos2_5_2_9b:
       return []
     case .v1, .v2, .kandinsky21:
       fatalError()
@@ -214,12 +215,13 @@ extension UNetFixedEncoder {
     isCfgEnabled: Bool, textGuidanceScale: Float, guidanceEmbed: Float,
     isGuidanceEmbedEnabled: Bool, distilledGuidanceLayers: Int, modifier: SamplerModifier,
     textEncoding: [DynamicGraph.Tensor<FloatType>],
-    timesteps: [Float], batchSize: Int, startHeight: Int, startWidth: Int, tokenLengthUncond: Int,
+    timesteps: [Float], audioShiftRatio: Float, batchSize: Int, startHeight: Int, startWidth: Int, tokenLengthUncond: Int,
     tokenLengthCond: Int, lora: [LoRAConfiguration], tiledDiffusion: TiledConfiguration,
     teaCache teaCacheConfiguration: TeaCacheConfiguration, isBF16: Bool,
     injectedControls: [(
       model: ControlModel<FloatType>, hints: [([DynamicGraph.Tensor<FloatType>], Float)]
-    )], referenceImages: [DynamicGraph.Tensor<FloatType>]
+    )], referenceImages: [DynamicGraph.Tensor<FloatType>],
+    referenceAudios: [DynamicGraph.Tensor<FloatType>]
   ) -> ([DynamicGraph.AnyTensor], ModelWeightMapper?) {
     func valueOr(
       _ usesFlashAttention: UseFlashAttention, _ value: FlashAttentionLevel
@@ -250,7 +252,7 @@ extension UNetFixedEncoder {
       externalOnDemand
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
     switch version {
-    case .ideogram4:
+    case .ideogram4, .mossImage, .minimaxH3Image, .minimaxH3, .flux3_5b:
       let c0 = textEncoding[0]
       let featureLength = c0.shape[2]
       let useUnconditionalDiT =
@@ -992,7 +994,7 @@ extension UNetFixedEncoder {
         .hiDreamI1, .hiDreamO1, .qwenImage, .qwenImage2_1, .wan22_5b, .zImage, .ernieImage, .flux2,
         .flux2_9b,
         .flux2_4b, .cosmos2_5_2b, .ltx2, .ltx2_3, .seedvr2_3b, .seedvr2_7b, .ideogram4, .krea2,
-        .longcatVideoAvatar1_5:
+        .longcatVideoAvatar1_5, .mossImage, .minimaxH3Image, .minimaxH3, .flux3_5b, .cosmos2_5_2_9b:
         fatalError()
       }
       var timeEmbeds = graph.variable(
@@ -1979,6 +1981,54 @@ extension UNetFixedEncoder {
       let cacheKey = "\(filePath):[fixed]" + (imageOffset > 0 ? ":ref" : "")
       let loadedFromWeightsCache = weightsCache.detach(
         cacheKey, to: fixed.parameters)
+      // pass41-B: qwenImage2_1 固定编码器路径补齐分层换出（对齐 UNetProtocol 动态路径 pass40）。
+      // 该路径原先裸 store.read 一次性读入全部 DiT 参数，双参考大 KV 下物理 OOM；
+      // 按 DT_DIT_OFFLOAD_ALL / DT_DIT_LAYER_WINDOW 对 transformer_blocks.<n> 逐张量换出。
+      let fixedExternalOnDemandResolved = ResidencyPolicy.streamingPreferred(
+        filePath: filePath,
+        workspaceBytes: ResidencyPolicy.workspaceEstimateBytes(width: startHeight, height: startWidth))
+      let fixedOffloadAll: Bool = {
+        if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
+        return fixedExternalOnDemandResolved || ResidencyPolicy.kvDitBlockSwap
+      }()
+      let fixedLayerWindow: Int = {
+        guard fixedOffloadAll else { return 0 }
+        if let env = ProcessInfo.processInfo.environment["DT_DIT_LAYER_WINDOW"] {
+          if env == "0" { return 0 }
+          if let n = Int(env), n > 0 { return n }
+          if env == "auto" { return ResidencyPolicy.adaptiveLayerWindowLayers(filePath: filePath) }
+        }
+        // 未设置/无法解析：保持 pass42b 保守默认 4；自适应仅在显式 auto 时启用。
+        return 4
+      }()
+      let fixedForcePartial = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] == "1"
+      let fixedPartial = (fixedExternalOnDemandResolved || fixedForcePartial) && fixedOffloadAll
+      if fixedPartial, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[RESIDENCY] fixed qwen partial offload preferred (auto=\(fixedExternalOnDemandResolved), force=\(fixedForcePartial))")
+      }
+      if fixedLayerWindow > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+        print("[DIT-WINDOW-FIXED] keep first \(fixedLayerWindow) transformer_blocks resident; rest externalOnDemand (partial=\(fixedPartial))")
+      }
+      let fixedOuterCodec: DynamicGraph.Store.Codec =
+        fixedPartial
+          ? .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+          : externalData
+      func fixedShouldOffload(name: String) -> Bool {
+        guard fixedPartial else { return false }
+        guard name.hasSuffix("-0]") else { return false }
+        if fixedOffloadAll, fixedLayerWindow > 0 {
+          for prefix in ["transformer_blocks.", "layers.", "blocks."] {
+            if let dot = name.range(of: prefix) {
+              let after = name[dot.upperBound...]
+              let numStr = after.prefix(while: { $0.isNumber })
+              if let idx = Int(numStr), idx < fixedLayerWindow { return false }
+              break
+            }
+          }
+        }
+        if fixedOffloadAll { return true }
+        return false
+      }
       graph.openStore(
         filePath, flags: .readOnly, externalStore: TensorData.externalStore(filePath: filePath)
       ) { store in
@@ -2023,7 +2073,15 @@ extension UNetFixedEncoder {
             }
           }
         } else if !loadedFromWeightsCache {
-          store.read("dit", model: fixed, codec: [.jit, .q6p, .q8p, .i8x, .ezm7, externalData])
+          store.read(
+            "dit", model: fixed,
+            codec: [.jit, .q6p, .q8p, .i8x, .ezm7, fixedOuterCodec]
+          ) { name, _, _, _ in
+            if fixedShouldOffload(name: name) {
+              return .continue(name, codec: [.ezm7, .externalOnDemand, .q6p, .q8p, .jit])
+            }
+            return .continue(name)
+          }
         }
       }
       let conditions = fixed(inputs: inputs[0], Array(inputs.dropFirst()))
@@ -2890,7 +2948,7 @@ extension UNetFixedEncoder {
           channels: 128)
       ).toGPU(0)
       return ([graph.variable(rotaryEmbedding)] + conditions, nil)
-    case .cosmos2_5_2b:
+    case .cosmos2_5_2b, .cosmos2_5_2_9b:
       let c0 = textEncoding[0]
       let h = startHeight / 2
       let w = startWidth / 2
@@ -2988,12 +3046,12 @@ extension UNetFixedEncoder {
       }
       var conditionOrNils: [DynamicGraph.AnyTensor?] = conditions
       precondition(
-        conditionOrNils.count == CosmosFixedTimeConditionCount + CosmosFixedKVConditionCount)
+        conditionOrNils.count == CosmosFixedTimeConditionCount(layers: 28) + CosmosFixedKVConditionCount(layers: 28))
       conditions = []
       for offset in 0..<conditionOrNils.count {
         guard let element = conditionOrNils[offset] else { continue }
         switch offset {
-        case 0..<CosmosFixedTimeConditionCount:
+        case 0..<CosmosFixedTimeConditionCount(layers: 28):
           conditions.append(element)
         default:
           let shape = element.shape

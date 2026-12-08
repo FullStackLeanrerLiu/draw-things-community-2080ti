@@ -67,6 +67,12 @@ public enum ResidencyPolicy {
     // stream instead of pinning: measured 9880MB used right before the DiT read, and the
     // DiT read then pushed the card to 11263MB where the guard aborts.
     var imageConditioned = false
+    // pass37-B: KV 阶梯决策结果（由 LocalImageGenerator 写入，UNetProtocol 读取）
+    var kvPrecision: String = "int8"
+    var ditBlockSwap: Bool = false
+    var referenceScale: Double = 1.0
+    var layerWindowMB: Int = 0
+    var kvPlanSummary: String = ""
   }
 
   /// Call once per request, before the text encoder is created.
@@ -105,6 +111,25 @@ public enum ResidencyPolicy {
     hint.forceGeneratorStreaming = false
     hint.imageConditioned = false
     hint.controlHintCount = 0
+    hint.kvPrecision = "int8"
+    hint.ditBlockSwap = false
+    hint.referenceScale = 1.0
+    hint.layerWindowMB = 0
+    hint.kvPlanSummary = ""
+  }
+
+  /// pass43a: 请求结束（含 throw/早退）时清理每请求驻留/KV 阶梯标量，防止持久化 gRPC
+  /// 单例把上一轮的块换出/参考缩放决策带进下一轮。generatorBytes/filePaths 是静态模型集，保留。
+  public static func endRequest() {
+    let hint = PipelineHint.shared
+    hint.forceGeneratorStreaming = false
+    hint.imageConditioned = false
+    hint.controlHintCount = 0
+    hint.kvPrecision = "int8"
+    hint.ditBlockSwap = false
+    hint.referenceScale = 1.0
+    hint.layerWindowMB = 0
+    hint.kvPlanSummary = ""
   }
 
   public static func noteImageConditioning(_ on: Bool) {
@@ -119,6 +144,43 @@ public enum ResidencyPolicy {
     if count > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] control hints=\(count) -> generator will stream")
     }
+  }
+
+  /// pass37-B: 记录本次请求的 KV/分层驻留阶梯决策，供 UNetProtocol 选择 offload 模式。
+  public static func recordKVPlan(
+    precision: String, ditBlockSwap: Bool, referenceScale: Double, layerWindowMB: Int,
+    summary: String
+  ) {
+    let h = PipelineHint.shared
+    h.kvPrecision = precision
+    h.ditBlockSwap = ditBlockSwap
+    h.referenceScale = referenceScale
+    h.layerWindowMB = layerWindowMB
+    h.kvPlanSummary = summary
+  }
+
+  public static var kvDitBlockSwap: Bool { PipelineHint.shared.ditBlockSwap }
+  public static var kvLayerWindowMB: Int { PipelineHint.shared.layerWindowMB }
+  public static var kvReferenceScale: Double { PipelineHint.shared.referenceScale }
+  public static var kvPlanSummary: String { PipelineHint.shared.kvPlanSummary }
+
+  /// pass43a: 热层（常驻 block）显存预算。仅在 KV 阶梯判定 uniBlockSwap（权重需块级换出）
+  /// 时启用：保守取 2.5 GiB 与卡总量 22% 的较小值，给 KV/激活/workspace/分配器余量留足空间，
+  /// 避免重蹈 pass42c 朴素跨请求保留导致的 DiT 阶段 VRAM-STOP。
+  public static func hotWindowBudgetBytes() -> UInt64 {
+    return min(UInt64(2_560) * 1_048_576, deviceMemoryBytes * 22 / 100)
+  }
+
+  /// pass43a: 把热层预算按 DiT 单 block 估算体积换算成常驻层数（clamp 0...12）。
+  /// 显式 DT_DIT_LAYER_WINDOW 由调用方优先处理；这里只在 auto/未设置且处于块级换出时自适应。
+  public static func adaptiveLayerWindowLayers(filePath: String, fallbackLayers: Int = 4) -> Int {
+    guard kvDitBlockSwap else { return fallbackLayers }
+    let footprint = checkpointFootprint(filePath)
+    guard footprint > 0 else { return fallbackLayers }
+    let perBlock = footprint / UInt64(KVLadder.layers)
+    guard perBlock > 0 else { return fallbackLayers }
+    let n = Int(hotWindowBudgetBytes() / perBlock)
+    return max(0, min(n, 12))
   }
 
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
