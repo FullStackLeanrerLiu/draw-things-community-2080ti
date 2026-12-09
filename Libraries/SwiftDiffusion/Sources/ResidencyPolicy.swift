@@ -67,12 +67,28 @@ public enum ResidencyPolicy {
     // stream instead of pinning: measured 9880MB used right before the DiT read, and the
     // DiT read then pushed the card to 11263MB where the guard aborts.
     var imageConditioned = false
+    // pass45-P0: 本请求的参考图数量（0=文生图，1=单参考换脸/图生图，2+=多参考）。预取策略按它
+    // 区分：多参考时编码器与参考 VAE 已经在抢盘，再预取只会互相拖。
+    var referenceCount: Int = 0
     // pass37-B: KV 阶梯决策结果（由 LocalImageGenerator 写入，UNetProtocol 读取）
     var kvPrecision: String = "int8"
     var ditBlockSwap: Bool = false
     var referenceScale: Double = 1.0
     var layerWindowMB: Int = 0
     var kvPlanSummary: String = ""
+    // pass47: KV 死旋钮接线——显式请求精度 / 回退原因 / 参考缩放是否真正执行 / 阶梯换算出的常驻层数。
+    var requestedPrecision: String = ""
+    var precisionFallback: String = ""
+    var referenceScaleApply: Bool = false
+    var kvLayerWindowLayers: Int = 0
+    // pass48: 统一显存门控 MemoryGate 决策（请求级、采样前写入，UNetProtocol 加载 DiT 时消费）。
+    var gateTier: String = ""
+    var gateWindowLayers: Int = 0
+    var gateReferenceScale: Double = 1.0
+    var gatePrecision: String = "fp16"
+    var gateSummary: String = ""
+    var gateArmed: Bool = false
+    var gateEnvOverride: String = ""
   }
 
   /// Call once per request, before the text encoder is created.
@@ -116,6 +132,18 @@ public enum ResidencyPolicy {
     hint.referenceScale = 1.0
     hint.layerWindowMB = 0
     hint.kvPlanSummary = ""
+    hint.referenceCount = 0
+    hint.requestedPrecision = ""
+    hint.precisionFallback = ""
+    hint.referenceScaleApply = false
+    hint.kvLayerWindowLayers = 0
+    hint.gateTier = ""
+    hint.gateWindowLayers = 0
+    hint.gateReferenceScale = 1.0
+    hint.gatePrecision = "fp16"
+    hint.gateSummary = ""
+    hint.gateArmed = false
+    hint.gateEnvOverride = ""
   }
 
   /// pass43a: 请求结束（含 throw/早退）时清理每请求驻留/KV 阶梯标量，防止持久化 gRPC
@@ -130,6 +158,18 @@ public enum ResidencyPolicy {
     hint.referenceScale = 1.0
     hint.layerWindowMB = 0
     hint.kvPlanSummary = ""
+    hint.referenceCount = 0
+    hint.requestedPrecision = ""
+    hint.precisionFallback = ""
+    hint.referenceScaleApply = false
+    hint.kvLayerWindowLayers = 0
+    hint.gateTier = ""
+    hint.gateWindowLayers = 0
+    hint.gateReferenceScale = 1.0
+    hint.gatePrecision = "fp16"
+    hint.gateSummary = ""
+    hint.gateArmed = false
+    hint.gateEnvOverride = ""
   }
 
   public static func noteImageConditioning(_ on: Bool) {
@@ -138,6 +178,13 @@ public enum ResidencyPolicy {
       print("[RESIDENCY] image conditioned request -> encoder will stream")
     }
   }
+
+  /// pass45-P0: 参考图数量（预取与 KV 预算的区分依据）。
+  public static func noteReferenceCount(_ count: Int) {
+    PipelineHint.shared.referenceCount = count
+  }
+
+  public static var referenceCount: Int { PipelineHint.shared.referenceCount }
 
   public static func noteControlHints(_ count: Int) {
     PipelineHint.shared.controlHintCount = count
@@ -149,7 +196,8 @@ public enum ResidencyPolicy {
   /// pass37-B: 记录本次请求的 KV/分层驻留阶梯决策，供 UNetProtocol 选择 offload 模式。
   public static func recordKVPlan(
     precision: String, ditBlockSwap: Bool, referenceScale: Double, layerWindowMB: Int,
-    summary: String
+    summary: String, layerWindowLayers: Int = 0, requestedPrecision: String = "",
+    precisionFallback: String = "", referenceScaleApply: Bool = false
   ) {
     let h = PipelineHint.shared
     h.kvPrecision = precision
@@ -157,12 +205,79 @@ public enum ResidencyPolicy {
     h.referenceScale = referenceScale
     h.layerWindowMB = layerWindowMB
     h.kvPlanSummary = summary
+    h.kvLayerWindowLayers = layerWindowLayers
+    h.requestedPrecision = requestedPrecision
+    h.precisionFallback = precisionFallback
+    h.referenceScaleApply = referenceScaleApply
   }
 
   public static var kvDitBlockSwap: Bool { PipelineHint.shared.ditBlockSwap }
   public static var kvLayerWindowMB: Int { PipelineHint.shared.layerWindowMB }
   public static var kvReferenceScale: Double { PipelineHint.shared.referenceScale }
   public static var kvPlanSummary: String { PipelineHint.shared.kvPlanSummary }
+  /// pass47: KV 阶梯换算出的常驻 DiT block 层数（uniBlockSwap 时由调用方按 footprint 换算），
+  /// 供 UNetProtocol 在 DT_DIT_LAYER_WINDOW 未显式设置时消费，消除"写了 layerWindowMB 没人读"。
+  public static var kvLayerWindowLayers: Int { PipelineHint.shared.kvLayerWindowLayers }
+  public static var kvRequestedPrecision: String { PipelineHint.shared.requestedPrecision }
+  public static var kvPrecisionFallback: String { PipelineHint.shared.precisionFallback }
+  public static var kvReferenceScaleApply: Bool { PipelineHint.shared.referenceScaleApply }
+
+  // pass48: 记录统一 MemoryGate 决策（单一事实源），供 UNetProtocol 真实驱动 codec/offload/window。
+  public static func recordGateDecision(_ d: MemoryGate.Decision) {
+    let h = PipelineHint.shared
+    h.gateTier = d.tier.rawValue
+    h.gateWindowLayers = d.windowLayers
+    h.gateReferenceScale = d.referenceScale
+    h.gatePrecision = d.effectivePrecision
+    h.gateSummary = d.reasons.joined(separator: " | ")
+    h.gateArmed = d.referenceScaleArmed
+    h.gateEnvOverride = d.envOverride
+  }
+  public static var gateTier: MemoryGate.Tier? {
+    let raw = PipelineHint.shared.gateTier
+    return raw.isEmpty ? nil : MemoryGate.Tier(rawValue: raw)
+  }
+  public static var gateWindowLayers: Int { PipelineHint.shared.gateWindowLayers }
+  public static var gateReferenceScale: Double { PipelineHint.shared.gateReferenceScale }
+  public static var gatePrecision: String { PipelineHint.shared.gatePrecision }
+  public static var gateSummary: String { PipelineHint.shared.gateSummary }
+  public static var gateArmed: Bool { PipelineHint.shared.gateArmed }
+  public static var gateEnvOverride: String { PipelineHint.shared.gateEnvOverride }
+
+  /// pass49-P0: gate 决策是否要求块级/全量换出（保守档）。env 显式优先由调用方先判；
+  /// 无 gate 决策返回 nil，调用方回退旧 env/auto 链。resident/residentInt8 返回 false。
+  public static var gatePrefersPartialOffload: Bool? {
+    guard let tier = gateTier else { return nil }
+    switch tier {
+    case .blockSwap, .referenceScale, .fullOffload, .reject: return true
+    case .resident, .residentInt8: return false
+    }
+  }
+
+  /// pass49-P0: gate 建议热层窗口；resident 档为 0，保守档取 gateWindowLayers（fullOffload/reject 默认 4）。
+  public static var gateEffectiveWindow: Int? {
+    guard let tier = gateTier else { return nil }
+    switch tier {
+    case .resident, .residentInt8: return 0
+    default: return max(0, gateWindowLayers)
+    }
+  }
+
+  /// pass49-P0: gate 是否应在 UNet/ccv 初始化早期强制 partial 换出（对齐 env OFFLOAD_ALL 的早期副作用）。
+  /// 仅在明确紧张（fullOffload/reject/referenceScale）或存在参考/图像条件 KV（blockSwap）时启用；
+  /// 纯文生图小量化（i4x 运行时系数保守高估）被判 blockSwap 时不强制，保留 pass48 快速 mmap/resident 路径，
+  /// 避免暖请求被逐层换出拖慢（pass49d 实测 512w 13.7s→24.2s 回归）。
+  public static var gateForceEarlyPartial: Bool {
+    guard let tier = gateTier else { return false }
+    switch tier {
+    case .fullOffload, .reject, .referenceScale:
+      return true
+    case .blockSwap:
+      return PipelineHint.shared.referenceCount > 0 || PipelineHint.shared.imageConditioned
+    case .resident, .residentInt8:
+      return false
+    }
+  }
 
   /// pass43a: 热层（常驻 block）显存预算。仅在 KV 阶梯判定 uniBlockSwap（权重需块级换出）
   /// 时启用：保守取 2.5 GiB 与卡总量 22% 的较小值，给 KV/激活/workspace/分配器余量留足空间，
@@ -173,14 +288,21 @@ public enum ResidencyPolicy {
 
   /// pass43a: 把热层预算按 DiT 单 block 估算体积换算成常驻层数（clamp 0...12）。
   /// 显式 DT_DIT_LAYER_WINDOW 由调用方优先处理；这里只在 auto/未设置且处于块级换出时自适应。
-  public static func adaptiveLayerWindowLayers(filePath: String, fallbackLayers: Int = 4) -> Int {
-    guard kvDitBlockSwap else { return fallbackLayers }
+  /// pass47: 不依赖 PipelineHint 的纯换算（recordKVPlan 写入前即可调用），与 adaptiveLayerWindowLayers 同口径：
+  /// 热层预算 / 单 block 估算体积，clamp 0...12；footprint 不可信时返回 0。
+  public static func layerWindowLayersForFootprint(filePath: String) -> Int {
     let footprint = checkpointFootprint(filePath)
-    guard footprint > 0 else { return fallbackLayers }
+    guard footprint > 0 else { return 0 }
     let perBlock = footprint / UInt64(KVLadder.layers)
-    guard perBlock > 0 else { return fallbackLayers }
+    guard perBlock > 0 else { return 0 }
     let n = Int(hotWindowBudgetBytes() / perBlock)
     return max(0, min(n, 12))
+  }
+
+  public static func adaptiveLayerWindowLayers(filePath: String, fallbackLayers: Int = 4) -> Int {
+    guard kvDitBlockSwap else { return fallbackLayers }
+    let n = layerWindowLayersForFootprint(filePath: filePath)
+    return n > 0 ? n : fallbackLayers
   }
 
   /// Bytes of weights one stage (text encoder or dit) may keep pinned on the GPU.
@@ -238,6 +360,24 @@ public enum ResidencyPolicy {
       }
     }
     return total
+  }
+
+  /// int8 形态的真实占用估算。pass46：q6p/i4x/q8p/i8x 在 sm75 上都以 int8 rowwise 参与
+  /// GEMM（sm75 无 IMMA，走 dp4a/row-wise int8 路径），权重的 int8 展开约为文件大小的
+  /// 1.3 倍：f16 展开约 2.6×文件（i4x 4.12GB→13.2GB、q6p 5.64GB→13.2GB 实测），int8 恰为
+  /// f16 的一半。这个值只用来判断"能不能整块常驻"，不参与实际分配。
+  public static func int8ResidentEstimateBytes(filePath: String) -> UInt64? {
+    let bytes = checkpointBytes(filePath)
+    guard bytes > 0 else { return nil }
+    return bytes * 13 / 10
+  }
+
+  /// 该 DiT 能否以 int8 形态整块常驻：int8 权重 + 采样工作区仍需落在
+  /// `residentWeightBudgetBytes`（卡总容量 - 1536MB 预留）之内。
+  /// 判 false 时调用方保持原有逐层换入，判 true 才允许关掉全量 offload。
+  public static func int8ResidentFits(filePath: String, workspaceBytes: UInt64 = 0) -> Bool {
+    guard let int8 = int8ResidentEstimateBytes(filePath: filePath) else { return false }
+    return int8 + workspaceBytes <= residentWeightBudgetBytes
   }
 
   /// Size-aware residency: a stage streams its weights from host memory only when
@@ -309,6 +449,48 @@ public enum ResidencyPolicy {
   }
 
 
+  /// 分段预取（pass45-P0）：`posix_fadvise(POSIX_FADV_WILLNEED)` 让内核把 checkpoint
+  /// 的一段页异步拉进 page cache，本进程不占内存、不阻塞。
+  ///
+  /// 为什么不是整文件读：ccv 逐 tensor 读时实测 ~110 MB/s，8 MiB 块整文件读 ~425 MB/s，
+  /// 但整文件读一个 17.58 GiB 的 DiT 要 41s 而且把 page cache 全冲掉，编码器同时在用盘时会
+  /// 互相踩。分段预取只覆盖前 `windowMB` 的窗口（默认 1 GiB），把"第一层开始算之前必须到齐"
+  /// 的那一段提前拉到内存，剩下的边走边取。
+  static func prefetchSegments(filePaths: [String], windowMB: Int = 1_024, label: String = "generator") {
+    #if canImport(Glibc)
+    guard !filePaths.isEmpty else { return }
+    let trace = ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil
+    let window = Int64(max(windowMB, 64)) << 20
+    let segment: Int64 = 64 << 20
+    for path in filePaths {
+      let fm = FileManager.default
+      let blobs = path + "-tensordata"
+      let source = fm.fileExists(atPath: blobs) ? blobs : path
+      guard let attrs = try? fm.attributesOfItem(atPath: source),
+        let size = (attrs[.size] as? NSNumber)?.int64Value, size > Int64(1 << 30)
+      else { continue }
+      let start = Date()
+      let fd = open(source, O_RDONLY)
+      guard fd >= 0 else { continue }
+      var off: Int64 = 0
+      var advised: Int64 = 0
+      while off < size, advised < window {
+        let len = min(segment, min(size - off, window - advised))
+        posix_fadvise(fd, off_t(off), off_t(len), POSIX_FADV_WILLNEED)
+        off += len
+        advised += len
+      }
+      close(fd)
+      if trace {
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        print(
+          "[PREFETCH] \(label) \((source as NSString).lastPathComponent) ahead=\(advised >> 20)MB/\(size >> 20)MB in \(ms)ms (async)"
+        )
+      }
+    }
+    #endif
+  }
+
   /// Warm the generator weights into page cache, sequentially.
   ///
   /// ccv pulls weights tensor by tensor, which measures ~110 MB/s on this disk; the same
@@ -369,7 +551,15 @@ public enum ResidencyPolicy {
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] release encoder models=\(models.count)")
     }
-    warmGeneratorWeights()
+    // pass45-P0：默认改成非阻塞分段预取（fadvise WILLNEED），只在 DT_WEIGHT_PREFETCH=1
+    // 时退回旧的整文件读（A/B 用）。整文件读 17.58 GiB 要 41s，且会把编码器刚用过的
+    // page cache 冲掉；窗口预取只拉首段，DiT 首层不必等盘。
+    if ProcessInfo.processInfo.environment["DT_WEIGHT_PREFETCH"] == "1" {
+      warmGeneratorWeights()
+    } else {
+      let win = Int(ProcessInfo.processInfo.environment["DT_PREFETCH_WIN_MB"] ?? "") ?? 1_024
+      prefetchSegments(filePaths: PipelineHint.shared.generatorFilePaths, windowMB: win)
+    }
     return []
   }
 
@@ -378,6 +568,15 @@ public enum ResidencyPolicy {
     guard bytes > 0 else { return false }
     let budget = encoderResidentBudgetBytes
     let stream = bytes > budget || PipelineHint.shared.imageConditioned
+    // pass45-P0：编码器流式时的分段预取。**实测结论：默认关闭**——1024 双参考冷启动
+    // 46.81s(vs 基线 41.52s)、暖 50.72s(vs 50.15s)，1024 档没有任何收益，冷启动时
+    // 预取与编码器自身读盘争抢反而更慢。只在"单参考 + 明确要开"时启用（换脸单图形态
+    // 值得在真机再验一轮）。DT_ENCODER_PREFETCH=1 打开，=0/未设关闭。
+    let refs = PipelineHint.shared.referenceCount
+    if stream, ProcessInfo.processInfo.environment["DT_ENCODER_PREFETCH"] == "1", refs <= 1 {
+      let win = Int(ProcessInfo.processInfo.environment["DT_ENCODER_PREFETCH_WIN_MB"] ?? "") ?? 2_048
+      prefetchSegments(filePaths: filePaths, windowMB: win, label: "encoder")
+    }
     if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[RESIDENCY] encoder weights=\(bytes >> 20)MB budget=\(budget >> 20)MB stream=\(stream) paths=\(filePaths.map { ($0 as NSString).lastPathComponent })")
     }

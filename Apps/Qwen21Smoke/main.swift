@@ -55,6 +55,10 @@ var prompt = "a red cube on a table, studio lighting"
 var negativePrompt = ""
 var loraFile: String? = nil
 var loraWeight: Float = 1.0
+var imagePaths: [String] = []
+var maskPath: String? = nil
+var strength: Float = 1.0
+var refsOnly = false
 let args = CommandLine.arguments
 var argIndex = 1
 while argIndex < args.count {
@@ -68,6 +72,12 @@ while argIndex < args.count {
   case "--lora":
     argIndex += 1; if argIndex < args.count { loraFile = args[argIndex] }
     argIndex += 1; if argIndex < args.count { loraWeight = Float(args[argIndex]) ?? loraWeight }
+  case "--image":
+    argIndex += 1; if argIndex < args.count { imagePaths.append(args[argIndex]) }
+  case "--refs-only":
+    refsOnly = true
+  case "--mask": argIndex += 1; if argIndex < args.count { maskPath = args[argIndex] }
+  case "--strength": argIndex += 1; if argIndex < args.count { strength = Float(args[argIndex]) ?? strength }
   case "--out": argIndex += 1; if argIndex < args.count { outputPath = args[argIndex] }
   case "--steps": argIndex += 1; if argIndex < args.count { steps = Int(args[argIndex]) ?? steps }
   case "--cfg": argIndex += 1; if argIndex < args.count { cfg = Float(args[argIndex]) ?? cfg }
@@ -116,8 +126,127 @@ if tiledGen {
 if let loraFile {
   builder.loras = [LoRA(file: loraFile, weight: loraWeight, mode: .all)]
 }
+builder.strength = Float32(strength)
 let configuration = builder.build()
 log("configuration: model=\(configuration.model ?? "nil") steps=\(configuration.steps) cfg=\(configuration.guidanceScale) sampler=\(configuration.sampler) shift=\(configuration.shift) rdShift=\(configuration.resolutionDependentShift) loras=\(configuration.loras.map { $0.file ?? "none" }) tiledGen=\(configuration.tiledDiffusion)(\(Int(configuration.diffusionTileWidth) * 64)x\(Int(configuration.diffusionTileHeight) * 64) ov\(Int(configuration.diffusionTileOverlap) * 64)) size=\(configuration.startWidth * 64)x\(configuration.startHeight * 64) seed=\(configuration.seed)")
+
+func loadPPM(path: String) throws -> Tensor<FloatType> {
+  let data = try Data(contentsOf: URL(fileURLWithPath: path))
+  var bytes = [UInt8](data)
+  var pos = 0
+  func nextToken() -> [UInt8] {
+    while pos < bytes.count {
+      let b = bytes[pos]
+      if b == 35 {
+        while pos < bytes.count && bytes[pos] != 10 { pos += 1 }
+        pos += 1
+        continue
+      }
+      if b == 32 || b == 10 || b == 13 || b == 9 { pos += 1; continue }
+      break
+    }
+    let start = pos
+    while pos < bytes.count && bytes[pos] != 32 && bytes[pos] != 10 && bytes[pos] != 13 && bytes[pos] != 9 { pos += 1 }
+    return Array(bytes[start..<pos])
+  }
+  let magic = String(bytes: nextToken(), encoding: .ascii) ?? ""
+  guard magic == "P6" else {
+    throw NSError(domain: "qwen21smoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "only P6 PPM supported, got \(magic)"])
+  }
+  let w = Int(String(bytes: nextToken(), encoding: .ascii) ?? "0") ?? 0
+  let h = Int(String(bytes: nextToken(), encoding: .ascii) ?? "0") ?? 0
+  let maxval = Int(String(bytes: nextToken(), encoding: .ascii) ?? "255") ?? 255
+  if pos < bytes.count { pos += 1 }
+  guard w > 0, h > 0, maxval == 255 else {
+    throw NSError(domain: "qwen21smoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "bad PPM dims/maxval \(w)x\(h) \(maxval)"])
+  }
+  let need = w * h * 3
+  guard pos + need <= bytes.count else {
+    throw NSError(domain: "qwen21smoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "truncated PPM data"])
+  }
+  var tensor = Tensor<FloatType>(.CPU, .NHWC(1, h, w, 3))
+  for y in 0..<h {
+    for x in 0..<w {
+      let o = pos + (y * w + x) * 3
+      for c in 0..<3 {
+        tensor[0, y, x, c] = FloatType((Float(bytes[o + c]) / 255.0) * 2.0 - 1.0)
+      }
+    }
+  }
+  return tensor
+}
+
+/// 蒙版：PPM(P6) 读成单通道 UInt8 张量，取值严格 0/1（DT 侧 `mask == 1 ? 1 : 0`，255 会被当成 0）。
+func loadMaskPPM(path: String) throws -> Tensor<UInt8> {
+  let data = try Data(contentsOf: URL(fileURLWithPath: path))
+  var bytes = [UInt8](data)
+  var pos = 0
+  func nextToken() -> [UInt8] {
+    while pos < bytes.count {
+      let b = bytes[pos]
+      if b == 35 {
+        while pos < bytes.count && bytes[pos] != 10 { pos += 1 }
+        pos += 1
+        continue
+      }
+      if b == 32 || b == 10 || b == 13 || b == 9 { pos += 1; continue }
+      break
+    }
+    let start = pos
+    while pos < bytes.count && bytes[pos] != 32 && bytes[pos] != 10 && bytes[pos] != 13
+      && bytes[pos] != 9
+    { pos += 1 }
+    return Array(bytes[start..<pos])
+  }
+  let magic = String(bytes: nextToken(), encoding: .ascii) ?? ""
+  guard magic == "P6" else {
+    throw NSError(
+      domain: "qwen21smoke", code: 11,
+      userInfo: [NSLocalizedDescriptionKey: "mask: only P6 PPM supported, got \(magic)"])
+  }
+  let w = Int(String(bytes: nextToken(), encoding: .ascii) ?? "0") ?? 0
+  let h = Int(String(bytes: nextToken(), encoding: .ascii) ?? "0") ?? 0
+  let maxval = Int(String(bytes: nextToken(), encoding: .ascii) ?? "255") ?? 255
+  if pos < bytes.count { pos += 1 }
+  guard w > 0, h > 0, maxval == 255, pos + w * h * 3 <= bytes.count else {
+    throw NSError(
+      domain: "qwen21smoke", code: 12,
+      userInfo: [NSLocalizedDescriptionKey: "mask: bad PPM \(w)x\(h) maxval=\(maxval)"])
+  }
+  // DT 的 binary mask 是 2D (height, width)，取值 0/1/2/3：
+  //   2 = 显式蒙版（该区域保留 0 的区域，被蒙版区域重绘）；1 = 从纯噪声填充；0/3 = 保留。
+  // 传 4D 会触发 isInpainting 的 binaryMask[y, x] 越界（SIGILL），必须 2D。
+  var tensor = Tensor<UInt8>(.CPU, .NC(h, w))
+  for y in 0..<h {
+    for x in 0..<w {
+      let o = pos + (y * w + x) * 3
+      let luma = (Int(bytes[o]) + Int(bytes[o + 1]) + Int(bytes[o + 2])) / 3
+      tensor[y, x] = luma > 127 ? 2 : 0
+    }
+  }
+  return tensor
+}
+
+var inputImage: Tensor<FloatType>? = nil
+var inputHints: [(ControlHintType, [(AnyTensor, Float)])] = []
+let loadedImages = try imagePaths.map { try loadPPM(path: $0) }
+var inputMask: Tensor<UInt8>? = nil
+if let maskPath {
+  inputMask = try loadMaskPPM(path: maskPath)
+  let ms = inputMask!.shape
+  log("mask loaded: \(ms[1])x\(ms[0]) dims=\(ms.count) (2=repaint)")
+}
+if refsOnly {
+  if !loadedImages.isEmpty {
+    inputHints.append((.shuffle, loadedImages.map { ($0 as AnyTensor, Float(1.0)) }))
+  }
+} else {
+  if let first = loadedImages.first { inputImage = first }
+  if loadedImages.count > 1 {
+    inputHints.append((.shuffle, loadedImages.dropFirst().map { ($0 as AnyTensor, Float(1.0)) }))
+  }
+}
+log("images loaded: \(loadedImages.count) refsOnly=\(refsOnly) main=\(inputImage != nil) shuffleTensors=\(inputHints.reduce(0) { $0 + $1.1.count })")
 
 let generator = RemoteImageGenerator(
   name: "qwen21-smoke", deviceType: .laptop, client: client,
@@ -127,8 +256,8 @@ let generator = RemoteImageGenerator(
 let start = Date()
 let (tensors, _, _) = try generator.generate(
   trace: ImageGeneratorTrace(fromBridge: true),
-  image: nil, scaleFactor: 1, mask: nil,
-  hints: [], text: prompt, negativeText: negativePrompt,
+  image: inputImage, scaleFactor: 1, mask: inputMask,
+  hints: inputHints, text: prompt, negativeText: negativePrompt,
   configuration: configuration, fileMapping: [:], keywords: [],
   cancellation: { _ in },
   feedback: { signpost, signposts, _ in

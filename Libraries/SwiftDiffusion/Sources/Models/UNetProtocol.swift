@@ -662,6 +662,13 @@ public func externalOnDemandPartially(
   isPartialOffloadPreferred: Bool
 ) -> Bool {
   guard !externalOnDemand else { return false }
+  // pass49-P0: 纯 auto（无 env override）且 MemoryGate 判保守换出档时，强制 partial external-on-demand，
+  // 覆盖 LocalImageGenerator 四处 makeExternalData 的版本/容量启发式（11GB sm75 上偏乐观）。
+  // env 显式路径（gateEnvOverride 非空）保持原启发式，不改变 pass47/pass49b 已验证行为。
+  if ResidencyPolicy.gateEnvOverride.isEmpty,
+     ResidencyPolicy.gateForceEarlyPartial {
+    return true
+  }
   let memoryCapacity = isPartialOffloadPreferred ? MemoryCapacity.medium : memoryCapacity
   switch memoryCapacity {
   case .high:
@@ -2465,25 +2472,62 @@ extension UNetFromNNC {
     // fits is pinned as before. DT_DIT_OFFLOAD_ALL stays as a manual override (=1 forces
     // partial offload even for a small DiT, =0 forces plain on-demand streaming).
     let kvBlockSwap = ResidencyPolicy.kvDitBlockSwap
-    let offloadAllWeights: Bool = {
+    // pass46：q6 系列"隐形慢"的根因。全量 offload 会把每一层改写成
+    // [.ezm7, .externalOnDemand, .q6p, .q8p, .jit]，每次前向都把权重从磁盘按需重读并重新
+    // palette 解码；实测 1024×1536 8 步里 3.0–4.5s/步 全耗在这里（首装载另占 7.6s）。
+    // 而 int8 权重的真实占用只有约 6.6GB，本可以连同采样工作区整块装进 10.2GB 闸。
+    //   DT_DIT_RESIDENT_INT8=0  关闭（回旧行为）
+    //   DT_DIT_RESIDENT_INT8=1  对任何量化 ckpt 都尝试常驻
+    //   缺省 auto               只对 .i8x（真 int8 编码，可整块驻留）尝试
+    var int8ResidentFit: Bool = {
+      let env = ProcessInfo.processInfo.environment["DT_DIT_RESIDENT_INT8"]
+      if env == "0" { return false }
+      // pass47: 显式 =1 强制常驻，跳过保守估算门（OOM 由 CCV_VRAM_HARD_MB 硬闸兜底），
+      // 用于 i8x/q6p 真实 A/B；auto（未设置）仍走 int8ResidentFits 保守判定，仅 .i8x 默认尝试。
+      if env == "1" { return true }
+      let ws = ResidencyPolicy.workspaceEstimateBytes(
+        width: startWidth * tileScaleFactor, height: startHeight * tileScaleFactor)
+      guard ResidencyPolicy.int8ResidentFits(filePath: filePath, workspaceBytes: ws) else {
+        return false
+      }
+      return filePath.lowercased().contains("i8x")
+    }()
+    var offloadAllWeights: Bool = {
       if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
+      // pass49-P0: auto 无 env 时，仅在明确紧张/有参考 KV（gateForceEarlyPartial）于 UNet 初始化早期强制换出；
+      // 纯文生图被保守系数误判 blockSwap 时不强制，保留 pass48 快速 mmap 路径（防 t2i 暖请求回归）。
+      if ResidencyPolicy.gateForceEarlyPartial { return true }
+      if int8ResidentFit {
+        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+          print("[RESIDENCY] int8 weights fit the budget; keep the whole DiT resident")
+        }
+        return false
+      }
       return externalOnDemandResolved || kvBlockSwap
     }()
     // pass37-B 分层驻留窗口：超大 DiT 部分换出时保留前 N 个 block 常驻（热层），
     // 其余按 externalOnDemand 逐块换入。DT_DIT_LAYER_WINDOW=0 关闭；正整数显式指定层数；
     // auto（默认）在部分换出时保留前 4 层。
-    let layerWindowKeepLayers: Int = {
+    var layerWindowKeepLayers: Int = {
       guard offloadAllWeights else { return 0 }
       if let env = ProcessInfo.processInfo.environment["DT_DIT_LAYER_WINDOW"] {
         if env == "0" { return 0 }
         if let n = Int(env), n > 0 { return n }
         if env == "auto" { return ResidencyPolicy.adaptiveLayerWindowLayers(filePath: filePath) }
+        // 显式 env 无法解析（如 "abc"）：落到下方 KV 阶梯/默认，不静默吞掉。
       }
-      // 未设置/无法解析：保持 pass42b 保守默认 4；自适应仅在显式 auto 时启用（待 i8x/edit2509 验证后再翻默认）。
+      // pass49-P0: auto 无显式 LW 时优先 gate 建议热层窗口（多参考保守 win=4，纯文生图自适应）。
+      if let gateWindow = ResidencyPolicy.gateEffectiveWindow { return gateWindow }
+      // pass47: DT_DIT_LAYER_WINDOW 未显式设置时，优先消费 KV 阶梯 recordKVPlan 换算出的层数
+      // （uniBlockSwap 决策），消除 layerWindowMB 写而不读；无 KV 决策时保持 pass42b 保守默认 4。
+      if ResidencyPolicy.kvDitBlockSwap, ResidencyPolicy.kvLayerWindowLayers > 0 {
+        return ResidencyPolicy.kvLayerWindowLayers
+      }
       return 4
     }()
     let forcePartialOffload =
       ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] == "1"
+      || ResidencyPolicy.gateForceEarlyPartial
     if (externalOnDemandResolved || forcePartialOffload) && offloadAllWeights {
       externalOnDemandPartially = true
       if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
@@ -2493,9 +2537,47 @@ extension UNetFromNNC {
     if layerWindowKeepLayers > 0, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
       print("[DIT-WINDOW] keep first \(layerWindowKeepLayers) layers resident; rest externalOnDemand (partial=\(externalOnDemandPartially))")
     }
-    let externalData: DynamicGraph.Store.Codec =
-      externalOnDemandResolved && !offloadAllWeights
+    var externalData: DynamicGraph.Store.Codec =
+      (externalOnDemandResolved && !offloadAllWeights && !int8ResidentFit)
       ? .externalOnDemand : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+    // pass48: 统一 MemoryGate 决策优先于上面的分散 auto/env 链。请求级 MemoryGate 在采样前已写入
+    // PipelineHint；这里把档位真实映射到 offload / partial / 热层窗口 / codec，修复 KV 阶梯 advisory
+    // 不落地（externalOnDemandPartially 旧逻辑只认 externalOnDemandResolved/OFFLOAD_ALL，auto 下
+    // blockSwap 决策不会置位 partial，shouldOffload 直接 return false，DiT 整块加载撞硬闸 Signal6）。
+    // pass48-P0: 显式 DT_DIT_LAYER_WINDOW 优先于 gate 建议（修复 fullOffload 硬编码 win=0 覆盖 env）。
+    let explicitWindowEnv = ProcessInfo.processInfo.environment["DT_DIT_LAYER_WINDOW"] != nil
+    if MemoryGate.enabled, let gateTier = ResidencyPolicy.gateTier {
+      switch gateTier {
+      case .resident:
+        offloadAllWeights = false
+        int8ResidentFit = false
+        if !explicitWindowEnv { layerWindowKeepLayers = 0 }
+        externalOnDemandPartially = false
+      case .residentInt8:
+        offloadAllWeights = false
+        int8ResidentFit = true
+        if !explicitWindowEnv { layerWindowKeepLayers = 0 }
+        externalOnDemandPartially = false
+      case .blockSwap, .referenceScale:
+        offloadAllWeights = true
+        externalOnDemandPartially = true
+        if !explicitWindowEnv { layerWindowKeepLayers = max(0, ResidencyPolicy.gateWindowLayers) }
+      case .fullOffload:
+        // 复刻 pass47 实测稳定档：全量换出 + 前 4 层热层；env 显式 LW 时不覆盖。
+        offloadAllWeights = true
+        externalOnDemandPartially = true
+        if !explicitWindowEnv { layerWindowKeepLayers = 4 }
+      case .reject:
+        // 本轮：硬闸兜底前走最保守全量换出避免 Signal6；后续接 gRPC 明确错误返回与客户端提示。
+        offloadAllWeights = true
+        externalOnDemandPartially = true
+        if !explicitWindowEnv { layerWindowKeepLayers = 4 }
+      }
+      externalData = (offloadAllWeights && externalOnDemandPartially)
+        ? .externalOnDemand
+        : .externalData(deviceProperties.isFreadPreferred ? .fread : .mmap)
+      print("[MEM-GATE] UNet consume tier=\(gateTier.rawValue) offload=\(offloadAllWeights) partial=\(externalOnDemandPartially) win=\(layerWindowKeepLayers) int8=\(int8ResidentFit) codec=\(offloadAllWeights && externalOnDemandPartially ? "externalOnDemand" : "externalData") explicitLW=\(explicitWindowEnv)")
+    }
     let loadedFromWeightsCache = weightsCache.detach(filePath, to: unet.unwrapped.parameters)
 
     func shouldOffload(name: String) -> Bool {
@@ -2506,14 +2588,20 @@ extension UNetFromNNC {
         return false
       }
       // pass37-B 层窗口：前 layerWindowKeepLayers 个 block 常驻，不参与逐块换出。
+      // pass44：块前缀泛化到 Flux1 的 double_blocks/transformer_blocks（双块）与
+      // single_blocks/single_transformer_blocks（单块）；Qwen/ZImage/HiDream 等仍走 layers.。
       if offloadAllWeights, layerWindowKeepLayers > 0 {
-        if let dot = name.range(of: "layers."),
-          let end = name[dot.upperBound...].firstIndex(where: { !$0.isNumber })
-        {
-          let numStr = String(name[dot.upperBound..<end])
-          if let idx = Int(numStr), idx < layerWindowKeepLayers {
+        let blockPrefixes = [
+          "layers.", "double_blocks.", "transformer_blocks.",
+          "single_blocks.", "single_transformer_blocks."
+        ]
+        for prefix in blockPrefixes {
+          guard let dot = name.range(of: prefix) else { continue }
+          let digits = name[dot.upperBound...].prefix(while: { $0.isNumber })
+          if let idx = Int(digits), idx < layerWindowKeepLayers {
             return false
           }
+          break  // 命中第一个前缀即停止，避免 single_transformer 被 transformer 子串重复解析
         }
       }
       // Cards far below the checkpoint size: offload every weight tensor instead of only the
@@ -2757,7 +2845,7 @@ extension UNetFromNNC {
                     return .fail
                   }
                   if shouldOffload(name: name) {
-                    return .continue(name, codec: [.ezm7, .externalOnDemand, .q6p, .q8p, .jit])
+                    return .continue(name, codec: [.ezm7, .externalOnDemand, .i8x, .q6p, .q8p, .jit])
                   }
                   return result
                 case .final(_), .fail:
@@ -2826,7 +2914,7 @@ extension UNetFromNNC {
                     return .fail
                   }
                   if shouldOffload(name: name) {
-                    return .continue(name, codec: [.ezm7, .externalOnDemand, .q6p, .q8p, .jit])
+                    return .continue(name, codec: [.ezm7, .externalOnDemand, .i8x, .q6p, .q8p, .jit])
                   }
                   return result
                 case .final(_), .fail:
@@ -2876,7 +2964,7 @@ extension UNetFromNNC {
                 })
             }
             if shouldOffload(name: name) {
-              return .continue(name, codec: [.ezm7, .externalOnDemand, .q6p, .q8p, .jit])
+              return .continue(name, codec: [.ezm7, .externalOnDemand, .i8x, .q6p, .q8p, .jit])
             }
             return .continue(name)
           }
@@ -2888,7 +2976,7 @@ extension UNetFromNNC {
           codec: [.jit, .q6p, .q8p, .ezm7, .i8x, externalData]
         ) { name, _, _, _ in
           if shouldOffload(name: name) {
-            return .continue(name, codec: [.ezm7, .externalOnDemand, .q6p, .q8p, .jit])
+            return .continue(name, codec: [.ezm7, .externalOnDemand, .i8x, .q6p, .q8p, .jit])
           }
           return .continue(name)
         }

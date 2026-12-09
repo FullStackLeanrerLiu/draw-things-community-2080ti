@@ -1989,6 +1989,8 @@ extension UNetFixedEncoder {
         workspaceBytes: ResidencyPolicy.workspaceEstimateBytes(width: startHeight, height: startWidth))
       let fixedOffloadAll: Bool = {
         if let env = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] { return env != "0" }
+        // pass49-P0: 仅在明确紧张/有参考 KV 时驱动固定编码器路径换出（纯文生图不强制，防 t2i 回归）。
+        if ResidencyPolicy.gateForceEarlyPartial { return true }
         return fixedExternalOnDemandResolved || ResidencyPolicy.kvDitBlockSwap
       }()
       let fixedLayerWindow: Int = {
@@ -1998,10 +2000,13 @@ extension UNetFixedEncoder {
           if let n = Int(env), n > 0 { return n }
           if env == "auto" { return ResidencyPolicy.adaptiveLayerWindowLayers(filePath: filePath) }
         }
+        // pass49-P0: auto 无显式 LW 时优先 gate 建议窗口（多参考保守 win=4）。
+        if let gateWindow = ResidencyPolicy.gateEffectiveWindow { return gateWindow }
         // 未设置/无法解析：保持 pass42b 保守默认 4；自适应仅在显式 auto 时启用。
         return 4
       }()
       let fixedForcePartial = ProcessInfo.processInfo.environment["DT_DIT_OFFLOAD_ALL"] == "1"
+        || ResidencyPolicy.gateForceEarlyPartial
       let fixedPartial = (fixedExternalOnDemandResolved || fixedForcePartial) && fixedOffloadAll
       if fixedPartial, ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
         print("[RESIDENCY] fixed qwen partial offload preferred (auto=\(fixedExternalOnDemandResolved), force=\(fixedForcePartial))")

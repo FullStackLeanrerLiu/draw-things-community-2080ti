@@ -62,6 +62,51 @@ public final class TextConditioningCache {
       + "|fp=\(contentFingerprint)|pos=\(text)|neg=\(negativeText)"
   }
 
+  /// pass45-P1：图像条件请求的内容指纹。
+  ///
+  /// 参考图/视觉 token 决定 conditioning，旧键只记“有几张图 + 尺寸”，同数量不同图会错误命中，
+  /// 表现就是 pass37-A 的“命中后 DiT 输出冻结”。这里对宿主张量做稀疏采样（12×12 网格 × 前 3 通道）
+  /// 量化哈希：两张不同的参考图几乎不可能同哈希，而同图重复请求逐位一致。
+  /// 采样只读 ~1e3 个元素，成本远低于一次 8.4GB 编码器流式加载（实测 25.6s）。
+  public static func fingerprint(of tensors: [Tensor<FloatType>]) -> String {
+    guard !tensors.isEmpty else { return "" }
+    var hash: UInt64 = 0xcbf2_9ce4_8422_2325  // FNV-1a 64 初值
+    func mix(_ value: FloatType) {
+      // 张量元素是 Float16（FloatType），量化到 1/65536 精度足够区分参考图，且对 ±1 归一化输入无损。
+      let q = Int64((Float(value) * 65536).rounded())
+      hash = (hash ^ UInt64(bitPattern: q)) &* 0x100_0000_01b3
+    }
+    func mix(_ value: Int) {
+      hash = (hash ^ UInt64(bitPattern: Int64(value))) &* 0x100_0000_01b3
+    }
+    let grid = 12
+    for tensor in tensors {
+      let shape = tensor.shape
+      mix(shape.count)
+      for d in shape { mix(d) }
+      guard shape.count >= 3 else { continue }
+      let h = shape[shape.count - 3]
+      let w = shape[shape.count - 2]
+      let c = shape[shape.count - 1]
+      guard h > 0, w > 0, c > 0 else { continue }
+      let channels = min(c, 3)
+      for gy in 0 ..< grid {
+        let y = min(h - 1, (h - 1) * gy / grid)
+        for gx in 0 ..< grid {
+          let x = min(w - 1, (w - 1) * gx / grid)
+          for ch in 0 ..< channels {
+            if shape.count == 4 {
+              mix(tensor[0, y, x, ch])
+            } else {
+              mix(tensor[y, x, ch])
+            }
+          }
+        }
+      }
+    }
+    return String(format: "f%016llx", hash)
+  }
+
   public func lookup(
     _ key: String, graph: DynamicGraph
   ) -> (tensors: [DynamicGraph.Tensor<FloatType>], tokenLengthUncond: Int, tokenLengthCond: Int)? {

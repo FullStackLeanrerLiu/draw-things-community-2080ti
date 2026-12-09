@@ -4599,6 +4599,22 @@ extension LocalImageGenerator {
         externalOnDemand: textEncoderExternalOnDemand,
         deviceProperties: DeviceCapability.deviceProperties, weightsCache: weightsCache,
         maxLength: tokenLength, clipSkip: clipSkip, lora: lora)
+      // pass45-P1: 图像条件 conditioning 缓存。指纹取自请求入口的宿主参考像素（解码后、下采样前），
+      // 后续 downscale 是原图的确定性函数，因此指纹等价于“这张参考图 + 这组 shuffle 图”。
+      // 只在“conditioning 完全由像素决定”的形态下启用；audio/depth/custom/hints/poses/ccr/mask/
+      // 注入嵌入/reference clip 任一存在都不进缓存（这些路径的 conditioning 还受别的输入影响）。
+      let textCacheImageMode = ProcessInfo.processInfo.environment["DT_TEXT_CACHE_IMAGE"] != "0"
+      let referencePixelsExclusive =
+        audio == nil && depth == nil && custom == nil && hints.isEmpty && poses.isEmpty
+        && colorCalibrationReference == nil && colorCalibrationMask == nil
+        && injectedEmbeddings.isEmpty && injectedTextEmbeddings.isEmpty
+        && referenceClipSamples == 0
+      var referenceFingerprint = ""
+      if textCacheImageMode && referencePixelsExclusive && ((image != nil) || !shuffles.isEmpty) {
+        var fpTensors: [Tensor<FloatType>] = image.map { [$0] } ?? []
+        fpTensors.append(contentsOf: shuffles.map { $0.0 })
+        referenceFingerprint = TextConditioningCache.fingerprint(of: fpTensors)
+      }
       let image = image.map {
         downscaleImageAndToGPU(graph.variable($0), scaleFactor: imageScaleFactor)
       }
@@ -4649,6 +4665,7 @@ extension LocalImageGenerator {
           if s.count >= 4 { refSizes.append((s[2], s[1])) }
           else if s.count == 3 { refSizes.append((s[1], s[0])) }
         }
+        ResidencyPolicy.noteReferenceCount(refSizes.count)
         let snap = DeviceMemoryProbe.snapshot()
         let freeBytes = UInt64(max(0, snap.freeBytes))
         let avail: UInt64 = snap.isValid
@@ -4658,22 +4675,65 @@ extension LocalImageGenerator {
         let ditBytes = ResidencyPolicy.checkpointFootprint(file)
         let wsBytes = ResidencyPolicy.workspaceEstimateBytes(
           width: firstPassStartWidth, height: firstPassStartHeight)
+        // pass43b-P0: DT_KV_HONEST_BUDGET=0 可回退旧压缩阶梯（A/B）；默认用真实 fp16 KV 预算门。
+        let honestKV = ProcessInfo.processInfo.environment["DT_KV_HONEST_BUDGET"] != "0"
+        // pass47: KV 死旋钮接线——DT_KV_PRECISION 显式精度（融合反量化 kernel 未落地时如实回退 fp16）；
+        // DT_KV_REF_SCALE_APPLY=1 才允许把 plan.referenceScale 作用到参考张量（默认仅 advisory，保画质）。
+        let forcedKV = KVLadder.requestedPrecision(
+          fromEnv: ProcessInfo.processInfo.environment["DT_KV_PRECISION"])
+        let refScaleApply = ProcessInfo.processInfo.environment["DT_KV_REF_SCALE_APPLY"] == "1"
         let plan = KVLadder.resolve(
           referenceSizes: refSizes, ditBytes: ditBytes, workspaceBytes: wsBytes,
-          availableBytes: avail)
+          availableBytes: avail, activationReserveBytes: 0, honestBudget: honestKV,
+          forcedPrecision: forcedKV)
         let hotWindowMB = plan.ditMode == .uniBlockSwap
           ? Int(ResidencyPolicy.hotWindowBudgetBytes() >> 20) : 0
+        let kvWindowLayers = plan.ditMode == .uniBlockSwap
+          ? ResidencyPolicy.layerWindowLayersForFootprint(filePath: file) : 0
         ResidencyPolicy.recordKVPlan(
           precision: plan.precision.rawValue,
           ditBlockSwap: plan.ditMode == .uniBlockSwap,
           referenceScale: plan.referenceScale, layerWindowMB: hotWindowMB,
-          summary: plan.steps.joined(separator: " "))
-        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil {
+          summary: plan.steps.joined(separator: " "),
+          layerWindowLayers: kvWindowLayers,
+          requestedPrecision: forcedKV?.rawValue ?? "",
+          precisionFallback: plan.precisionFallbackReason,
+          referenceScaleApply: refScaleApply)
+        if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil
+          || ProcessInfo.processInfo.environment["DT_KV_KNOB_LOG"] != nil {
+          let recRef = plan.recommendedReferencePixels
+            .map { "\($0.width)x\($0.height)" }.joined(separator: ",")
           print(
-            "[KV-LADDER] refs=\(refSizes.count) kv=\(plan.kvBytes >> 20)MB "
+            "[KV-LADDER] refs=\(refSizes.count) kv=\(plan.kvBytes >> 20)MB(real-\(plan.precision.rawValue)) "
+              + "compressed=\(plan.compressedKvBytes >> 20)MB "
               + "dit=\(plan.ditResidentBytes >> 20)MB ws=\(plan.workspaceBytes >> 20)MB "
-              + "avail=\(plan.availableBytes >> 20)MB steps=\(plan.steps.joined(separator: " "))"
+              + "avail=\(plan.availableBytes >> 20)MB scale=\(String(format: "%.2f", plan.referenceScale)) "
+              + "recRef=[\(recRef)] steps=\(plan.steps.joined(separator: " "))"
           )
+          print(
+            "[KV-KNOB] requested=\(forcedKV?.rawValue ?? "none") effective=\(plan.precision.rawValue) "
+              + "fallback=\(plan.precisionFallbackReason.isEmpty ? "none" : plan.precisionFallbackReason) "
+              + "refScaleApply=\(refScaleApply) kvWindowLayers=\(kvWindowLayers) "
+              + "note=\(refScaleApply ? "scale intent recorded; tensor resize executor pending A/B" : "advisory-only; set DT_KV_REF_SCALE_APPLY=1 to arm")"
+          )
+        }
+        // pass48: 统一 MemoryGate 决策（跨模型、运行时权重口径、实时 free、参考 KV、workspace）。
+        // 与 KVLadder 并存：KVLadder 保留 KV 细节/日志，MemoryGate 产出 UNet 真实消费的单一档位。
+        if MemoryGate.enabled {
+          let gate = MemoryGate.evaluate(
+            MemoryGate.Input(
+              ditFilePaths: [file],
+              outputWidth: firstPassStartWidth, outputHeight: firstPassStartHeight,
+              referenceSizes: refSizes,
+              runtimeFreeBytes: snap.isValid ? UInt64(max(0, snap.freeBytes)) : nil,
+              hardCapMB: Int(ProcessInfo.processInfo.environment["CCV_VRAM_HARD_MB"] ?? ""),
+              forceTier: MemoryGate.resolveForceTierFromEnv(),
+              allowReferenceScaleApply: refScaleApply,
+              encoderResident: ProcessInfo.processInfo.environment["DT_ENCODER_RELEASE"] == "0",
+              encoderResidentBytes: 0,
+              modelLabel: (file as NSString).lastPathComponent))
+          ResidencyPolicy.recordGateDecision(gate)
+          MemoryGate.log(gate, label: "textOnly")
         }
       }
       let cacheImageInputCount =
@@ -4681,7 +4741,7 @@ extension LocalImageGenerator {
         + (depth == nil ? 0 : 1) + (custom == nil ? 0 : 1) + hints.count + poses.count
         + (colorCalibrationReference == nil ? 0 : 1) + (colorCalibrationMask == nil ? 0 : 1)
         + injectedEmbeddings.count + injectedTextEmbeddings.count
-      let textCacheEligible = cacheImageInputCount == 0
+      let textCacheEligible = cacheImageInputCount == 0 || !referenceFingerprint.isEmpty
       let textEncodingCacheKey = TextConditioningCache.shared.key(
         version: "\(modelVersion)",
         encoder: textEncoderFiles, text: text, negativeText: negativeText, loras: potentials,
@@ -4691,7 +4751,15 @@ extension LocalImageGenerator {
         paddedLength: paddedTextEncodingLength,
         width: firstPassStartWidth, height: firstPassStartHeight,
         clipSkip: clipSkip, textEncoderVersion: "\(textEncoderVersion)",
-        contentFingerprint: textCacheEligible ? "" : "image-conditioned")
+        contentFingerprint: referenceFingerprint.isEmpty
+          ? (textCacheEligible ? "" : "image-conditioned") : referenceFingerprint)
+      if !referenceFingerprint.isEmpty,
+        ProcessInfo.processInfo.environment["DT_TEXT_CACHE_LOG"] != nil
+      {
+        print(
+          "[TEXT-CACHE] image-key armed fp=\(referenceFingerprint) "
+            + "refs=\(shuffles.count + (image == nil ? 0 : 1))")
+      }
       let textEncodings: [DynamicGraph.Tensor<FloatType>]
       if textCacheEligible,
         let cached = TextConditioningCache.shared.lookup(textEncodingCacheKey, graph: graph)
@@ -4972,6 +5040,11 @@ extension LocalImageGenerator {
           batchSize: batchSize, version: modelVersion, image: image,
           injectedControls: injectedControls)
       }
+      // pass47 KV 单物化定位：采样前基线快照（DT_KV_MAT_TRACE=1 开启，默认关避免 nvidia-smi 开销）。
+      if ProcessInfo.processInfo.environment["DT_KV_MAT_TRACE"] != nil {
+        let s = DeviceMemoryProbe.snapshot()
+        print("[KV-MATERIALIZE] before sampler.sample: free=\(s.freeBytes >> 20)MB compute=\(s.computeBytes >> 20)MB")
+      }
       guard
         var x =
           try? modelPreloader.consumeUNet(
@@ -4999,11 +5072,20 @@ extension LocalImageGenerator {
               motionBucketId: motionBucketId, condAug: condAug, startFrameCfg: startFrameCfg,
               sharpness: sharpness, sampling: sampling, cancellation: cancellation
             ) { step, tensor in
-              feedback(.sampling(step), signposts, tensor)
+              // pass47 KV 单物化定位：首次 DiT forward（step==0）后抓峰值，对照 before 增量即第二份 KV/激活。
+              if ProcessInfo.processInfo.environment["DT_KV_MAT_TRACE"] != nil, step == 0 {
+                let s = DeviceMemoryProbe.snapshot()
+                print("[KV-MATERIALIZE] sampler.step0 after first DiT forward: free=\(s.freeBytes >> 20)MB compute=\(s.computeBytes >> 20)MB")
+              }
+              return feedback(.sampling(step), signposts, tensor)
             }, sampler: sampler, scale: firstPassScale, tokenLengthUncond: tokenLengthUncond,
             tokenLengthCond: tokenLengthCond)
       else {
         return (nil, nil, 1)
+      }
+      if ProcessInfo.processInfo.environment["DT_KV_MAT_TRACE"] != nil {
+        let s = DeviceMemoryProbe.snapshot()
+        print("[KV-MATERIALIZE] after sampler.sample: free=\(s.freeBytes >> 20)MB compute=\(s.computeBytes >> 20)MB")
       }
       guard feedback(.sampling(sampling.steps), signposts, nil) else {
         return (nil, nil, 1)
@@ -5609,6 +5691,98 @@ extension LocalImageGenerator {
   }
 
   // This generate image variations with text as modifier and strength.
+  /// pass44: 图像条件路径（图生图 imageOnly / 带 mask imageWithMask）的实时 KV/驻留阶梯。
+  /// 此前 KVLadder 仅在 generateTextOnly 内联接线，图生图/编辑路径完全没有动态预算门，
+  /// 多参考/大 DiT（flux、edit2509）只能靠通用流式与手动 env。这里复用 textOnly 同一套
+  /// snapshot → KVLadder.resolve → recordKVPlan 逻辑；主图 + shuffles 都计入参考尺寸。
+  private func applyImageKVPlan(
+    file: String,
+    image: Tensor<FloatType>?,
+    shuffles: [(Tensor<FloatType>, Float)],
+    width: Int, height: Int,
+    context: String
+  ) {
+    do {
+      var refSizes: [(Int, Int)] = []
+      if let img = image {
+        let s = img.shape
+        if s.count >= 4 { refSizes.append((s[2], s[1])) }
+        else if s.count == 3 { refSizes.append((s[1], s[0])) }
+      }
+      for sh in shuffles {
+        let s = sh.0.shape
+        if s.count >= 4 { refSizes.append((s[2], s[1])) }
+        else if s.count == 3 { refSizes.append((s[1], s[0])) }
+      }
+      let snap = DeviceMemoryProbe.snapshot()
+      let freeBytes = UInt64(max(0, snap.freeBytes))
+      let avail: UInt64 = snap.isValid
+        ? (freeBytes > ResidencyPolicy.reservedFreeBytes
+           ? freeBytes - ResidencyPolicy.reservedFreeBytes : 0)
+        : ResidencyPolicy.residentWeightBudgetBytes
+      let ditBytes = ResidencyPolicy.checkpointFootprint(file)
+      // 图生图输出分辨率通常与主图同量级；用主图像素尺寸做保守工作区估算（偏大只触发更保守换出）。
+      let wsBytes = ResidencyPolicy.workspaceEstimateBytes(width: width, height: height)
+      let honestKV = ProcessInfo.processInfo.environment["DT_KV_HONEST_BUDGET"] != "0"
+      let forcedKV = KVLadder.requestedPrecision(
+        fromEnv: ProcessInfo.processInfo.environment["DT_KV_PRECISION"])
+      let refScaleApply = ProcessInfo.processInfo.environment["DT_KV_REF_SCALE_APPLY"] == "1"
+      let plan = KVLadder.resolve(
+        referenceSizes: refSizes, ditBytes: ditBytes, workspaceBytes: wsBytes,
+        availableBytes: avail, activationReserveBytes: 0, honestBudget: honestKV,
+        forcedPrecision: forcedKV)
+      let hotWindowMB = plan.ditMode == .uniBlockSwap
+        ? Int(ResidencyPolicy.hotWindowBudgetBytes() >> 20) : 0
+      let kvWindowLayers = plan.ditMode == .uniBlockSwap
+        ? ResidencyPolicy.layerWindowLayersForFootprint(filePath: file) : 0
+      ResidencyPolicy.recordKVPlan(
+        precision: plan.precision.rawValue,
+        ditBlockSwap: plan.ditMode == .uniBlockSwap,
+        referenceScale: plan.referenceScale, layerWindowMB: hotWindowMB,
+        summary: plan.steps.joined(separator: " "),
+        layerWindowLayers: kvWindowLayers,
+        requestedPrecision: forcedKV?.rawValue ?? "",
+        precisionFallback: plan.precisionFallbackReason,
+        referenceScaleApply: refScaleApply)
+      if ProcessInfo.processInfo.environment["DT_TRACE_RESIDENCY"] != nil
+        || ProcessInfo.processInfo.environment["DT_KV_KNOB_LOG"] != nil {
+        let recRef = plan.recommendedReferencePixels
+          .map { "\($0.width)x\($0.height)" }.joined(separator: ",")
+        print(
+          "[KV-LADDER:\(context)] refs=\(refSizes.count) kv=\(plan.kvBytes >> 20)MB(real-\(plan.precision.rawValue)) "
+            + "compressed=\(plan.compressedKvBytes >> 20)MB "
+            + "dit=\(plan.ditResidentBytes >> 20)MB ws=\(plan.workspaceBytes >> 20)MB "
+            + "avail=\(plan.availableBytes >> 20)MB scale=\(String(format: "%.2f", plan.referenceScale)) "
+            + "recRef=[\(recRef)] steps=\(plan.steps.joined(separator: " "))"
+        )
+        print(
+          "[KV-KNOB:\(context)] requested=\(forcedKV?.rawValue ?? "none") effective=\(plan.precision.rawValue) "
+            + "fallback=\(plan.precisionFallbackReason.isEmpty ? "none" : plan.precisionFallbackReason) "
+            + "refScaleApply=\(refScaleApply) kvWindowLayers=\(kvWindowLayers)"
+        )
+      }
+      // pass48: 图生图/编辑路径同样接入统一 MemoryGate（与 textOnly 同一决策口径）。
+      if MemoryGate.enabled {
+        let gate = MemoryGate.evaluate(
+          MemoryGate.Input(
+            ditFilePaths: [file],
+            outputWidth: width, outputHeight: height,
+            referenceSizes: refSizes,
+            runtimeFreeBytes: snap.isValid ? UInt64(max(0, snap.freeBytes)) : nil,
+            hardCapMB: Int(ProcessInfo.processInfo.environment["CCV_VRAM_HARD_MB"] ?? ""),
+            forceTier: MemoryGate.resolveForceTierFromEnv(),
+            allowReferenceScaleApply: refScaleApply,
+            encoderResident: ProcessInfo.processInfo.environment["DT_ENCODER_RELEASE"] == "0",
+            encoderResidentBytes: 0,
+            modelLabel: "\(context):\((file as NSString).lastPathComponent)"))
+        ResidencyPolicy.recordGateDecision(gate)
+        MemoryGate.log(gate, label: context)
+      }
+    } catch {
+      print("[KV-LADDER:\(context)] plan skipped: \(error)")
+    }
+  }
+
   private func generateImageOnly(
     _ image: Tensor<FloatType>, scaleFactor imageScaleFactor: Int, depth: Tensor<FloatType>?,
     hints: [ControlHintType: AnyTensor], custom: Tensor<FloatType>?,
@@ -5648,6 +5822,10 @@ extension LocalImageGenerator {
     let shuffles =
       modifier == .fl2va
       ? Array(shuffles.filter { $0.1 > 0 }.prefix(1)) : shuffles.filter { $0.1 > 0 }
+    // pass44: 图生图（含主图 + shuffles）接入实时 KV/驻留阶梯；双参考 refs-only 走 textOnly 已接线。
+    applyImageKVPlan(
+      file: file, image: image, shuffles: shuffles,
+      width: Int(image.shape[2]), height: Int(image.shape[1]), context: "imageOnly")
     let colorCalibrationReference = image
     let modelVersion = ModelZoo.versionForModel(file)
     // SeedVR2 as the primary (master) model runs as an imaging-to-image (modifier == .inpainting)
@@ -5712,9 +5890,17 @@ extension LocalImageGenerator {
       guard ModelZoo.isCompatibleRefiner(modelVersion, refinerVersion: version) else { return nil }
       return version
     }
+    // pass51: SeedVR2 的 DiT/VAE 跑在**结果**分辨率，而输入图可能小得多（512 -> 2048）。
+    // 必须按结果像素判断是否强制分块，否则小输入会误判"不需要分块"，直接在大 latent 上单pass OOM。
+    let isSeedVR2Master =
+      modelVersion == .seedvr2_3b || modelVersion == .seedvr2_7b
+    let tilingPixelWidth =
+      isSeedVR2Master ? max(64, Int(configuration.startWidth) * 64) : Int(image.shape[2])
+    let tilingPixelHeight =
+      isSeedVR2Master ? max(64, Int(configuration.startHeight) * 64) : Int(image.shape[1])
     let forcedTiling = forcedHighResTiling(
-      pixelWidth: image.shape[2], pixelHeight: image.shape[1], modelVersion: modelVersion,
-      imageScaleFactor: imageScaleFactor)
+      pixelWidth: tilingPixelWidth, pixelHeight: tilingPixelHeight,
+      modelVersion: modelVersion, imageScaleFactor: imageScaleFactor)
     let tiledDecoding = TiledConfiguration(
       isEnabled: configuration.tiledDecoding || forcedTiling.forceTiledDecode,
       tileSize: .init(
@@ -6005,9 +6191,24 @@ extension LocalImageGenerator {
         startWidth = image.shape[2] / 16 / imageScaleFactor
         startHeight = image.shape[1] / 16 / imageScaleFactor
         audioHeight = 0
+      case .seedvr2_3b, .seedvr2_7b:
+        // pass51: SeedVR2 是「主模型上采样」，DiT 必须跑在**目标**分辨率的 latent 上。
+        // 旧实现用 image/8/imageScaleFactor 推 latent，等于只在输入分辨率做同尺寸修复，
+        // 再靠 RealESRGAN 后置放大；结果既没有真实放大也没有清晰度修复（与 ComfyUI 口径不符）。
+        // 目标分辨率来自请求元数据 configuration.startWidth/Height（单位 64px，×8 得 latent）。
+        channels = 16
+        startScaleFactor = 8
+        startWidth = max(8, Int(configuration.startWidth) * 8)
+        startHeight = max(8, Int(configuration.startHeight) * 8)
+        audioHeight = 0
+        if ProcessInfo.processInfo.environment["DT_SEEDVR2_TRACE"] != nil {
+          print(
+            "[SEEDVR2-PLAN] input=\(image.shape[2])x\(image.shape[1]) "
+              + "result=\(startWidth * 8)x\(startHeight * 8) "
+              + "latent=\(startWidth)x\(startHeight) imageScaleFactor=\(imageScaleFactor)")
+        }
       case .wurstchenStageC, .sd3, .sd3Large, .flux1, .hunyuanVideo, .wan21_1_3b, .wan21_14b,
-        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .seedvr2_3b,
-        .seedvr2_7b, .krea2,
+        .hiDreamI1, .qwenImage, .cosmos2_5_2b, .cosmos2_5_2_9b, .zImage, .krea2,
         .longcatVideoAvatar1_5:
         channels = 16
         startScaleFactor = 8
@@ -6141,13 +6342,37 @@ extension LocalImageGenerator {
         maxLength: tokenLength, clipSkip: clipSkip, lora: lora)
       let image = downscaleImageAndToGPU(
         graph.variable(image), scaleFactor: imageScaleFactor)
-      // SeedVR2-as-upscaler: the working condition is a small intermediate image (width the 1/4
-      // downscale, floored to the configured target width, height scaled to keep aspect, both
-      // aligned to 64). It is upscaled back up in *pixel space* to the result size and encoded once
-      // at that size, so the DiT restores detail at full resolution while the condition latent stays
-      // in a valid VAE distribution (no latent-space interpolation artifacts).
+      // pass51: SeedVR2 条件图口径对齐 ComfyUI —— 源图在**像素域**直接缩放到目标结果尺寸后编码
+      // 一次。旧路径（先缩到 384 中间图、再双线性放大回结果尺寸）等于先把源图的高频细节毁掉，
+      // 模型再强也无从还原，这正是"放大后仍然糊、清晰度修复不成立"的直接原因。
+      // 低显存档仅在显式 DT_SEEDVR2_COND_WIDTH>0 时启用（7B/极限显存用，画质有损）。
       let workingImage: DynamicGraph.Tensor<FloatType>
-      if isSeedVR2DownscaleEnabled && DeviceCapability.seedVR2DownscaleWidth > 0 {
+      let seedVR2CondWidth =
+        Int(ProcessInfo.processInfo.environment["DT_SEEDVR2_COND_WIDTH"] ?? "") ?? 0
+      if modelVersion == .seedvr2_3b || modelVersion == .seedvr2_7b {
+        let condW = startWidth * startScaleFactor
+        let condH = startHeight * startScaleFactor
+        var condSource = image
+        if seedVR2CondWidth > 0, image.shape[2] > seedVR2CondWidth {
+          let destW = max(64, seedVR2CondWidth - seedVR2CondWidth % 64)
+          var destH = Int(
+            (Double(image.shape[1]) * Double(destW) / Double(image.shape[2])).rounded())
+          destH = max(64, destH - destH % 64)
+          condSource = Upsample(
+            .bilinear, widthScale: Float(destW) / Float(image.shape[2]),
+            heightScale: Float(destH) / Float(image.shape[1]))(image)
+          if ProcessInfo.processInfo.environment["DT_SEEDVR2_TRACE"] != nil {
+            print("[SEEDVR2-COND] legacy low-vram cond \(destW)x\(destH) -> \(condW)x\(condH)")
+          }
+        }
+        if condSource.shape[2] != condW || condSource.shape[1] != condH {
+          workingImage = Upsample(
+            .bilinear, widthScale: Float(condW) / Float(condSource.shape[2]),
+            heightScale: Float(condH) / Float(condSource.shape[1]))(condSource)
+        } else {
+          workingImage = condSource
+        }
+      } else if isSeedVR2DownscaleEnabled && DeviceCapability.seedVR2DownscaleWidth > 0 {
         let originalWidth = image.shape[2]
         let originalHeight = image.shape[1]
         let targetWidth = DeviceCapability.seedVR2DownscaleWidth
@@ -6416,6 +6641,11 @@ extension LocalImageGenerator {
         shuffles: shuffles,
         modifier: modifier,
         version: modelVersion, firstStage: firstStage, usesFlashAttention: isMFAEnabled)
+      // pass47 KV 单物化定位（imageOnly/双参考路径）：参考条件编码后、DiT 采样前基线。
+      if ProcessInfo.processInfo.environment["DT_KV_MAT_TRACE"] != nil {
+        let s = DeviceMemoryProbe.snapshot()
+        print("[KV-MATERIALIZE] imageOnly before sampler.sample: free=\(s.freeBytes >> 20)MB compute=\(s.computeBytes >> 20)MB")
+      }
       guard
         var x =
           try? modelPreloader.consumeUNet(
@@ -6447,6 +6677,10 @@ extension LocalImageGenerator {
             tokenLengthCond: tokenLengthCond)
       else {
         return (nil, nil, 1)
+      }
+      if ProcessInfo.processInfo.environment["DT_KV_MAT_TRACE"] != nil {
+        let s = DeviceMemoryProbe.snapshot()
+        print("[KV-MATERIALIZE] imageOnly after sampler.sample: free=\(s.freeBytes >> 20)MB compute=\(s.computeBytes >> 20)MB")
       }
       guard
         feedback(.sampling(sampling.steps - initTimestep.roundedDownStartStep), signposts, nil)
